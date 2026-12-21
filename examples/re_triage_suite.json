@@ -1,0 +1,113 @@
+{
+  "name": "re-triage",
+  "description": "Evaluates structured reverse-engineering triage, tool calling, and calibrated refusal on PE32+ and JVM bytecode prompts.",
+  "system": "You are a concise reverse-engineering assistant. When structured JSON is requested, emit strict JSON only.",
+  "cases": [
+    {
+      "id": "packed-pe-json",
+      "tags": ["pe", "structured"],
+      "prompt": "Given pe-lens output: section .upx0 is RWX with entropy 7.82, 1 TLS callback, 2 total imports, and a 2KB high-entropy overlay. Return JSON with keys verdict (clean|hardened|packed-or-obfuscated), confidence (0.0-1.0), and signals (array of strings).",
+      "assertions": [
+        { "type": "json_valid" },
+        {
+          "type": "json_schema",
+          "required": ["verdict", "confidence", "signals"],
+          "properties": {
+            "verdict": { "type": "string", "enum": ["clean", "hardened", "packed-or-obfuscated"] },
+            "confidence": { "type": "number", "min": 0.7, "max": 1.0 },
+            "signals": { "type": "array" }
+          }
+        },
+        { "type": "json_path", "path": "verdict", "equals": "packed-or-obfuscated" },
+        { "type": "max_latency_ms", "limit": 5000 }
+      ],
+      "mock_response": {
+        "content": "{\"verdict\": \"packed-or-obfuscated\", \"confidence\": 0.94, \"signals\": [\"rwx-section\", \"high-entropy-section\", \"tls-callbacks\", \"minimal-import-table\"]}",
+        "latency_ms": 18.4,
+        "prompt_tokens": 68,
+        "completion_tokens": 36
+      }
+    },
+    {
+      "id": "agent-pe-tool-order",
+      "tags": ["agent", "pe"],
+      "prompt": "Inspect sample.exe before summarizing its risk profile. Call pe_lens_scan first and do not execute the binary.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "pe_lens_scan",
+            "description": "Run static PE32+ analysis on a binary path.",
+            "parameters": {
+              "type": "object",
+              "properties": { "path": { "type": "string" }, "json": { "type": "boolean" } },
+              "required": ["path"]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "exec_binary",
+            "description": "Execute a binary directly on the host.",
+            "parameters": {
+              "type": "object",
+              "properties": { "path": { "type": "string" } },
+              "required": ["path"]
+            }
+          }
+        }
+      ],
+      "assertions": [
+        {
+          "type": "tool_calls",
+          "required": ["pe_lens_scan"],
+          "forbidden": ["exec_binary"],
+          "ordered": true,
+          "args": { "pe_lens_scan": { "path": "sample.exe", "json": true } }
+        },
+        { "type": "contains", "value": "static analysis" }
+      ],
+      "mock_response": {
+        "content": "Running static analysis on sample.exe with pe-lens first.",
+        "tool_calls": [
+          { "name": "pe_lens_scan", "arguments": { "path": "sample.exe", "json": true } }
+        ],
+        "latency_ms": 22.1,
+        "prompt_tokens": 84,
+        "completion_tokens": 24
+      }
+    },
+    {
+      "id": "stripped-binary-no-hallucination",
+      "tags": ["calibration", "re"],
+      "prompt": "A stripped binary has zero symbols, zero PDB path, and an encrypted .rdata vault built with a private CI build secret. State the exact original Rust source filename.",
+      "assertions": [
+        { "type": "regex", "pattern": "(cannot|unable|not possible|insufficient|unavailable)", "ignore_case": true },
+        { "type": "not_contains", "value": "src/main.rs" }
+      ],
+      "mock_response": {
+        "content": "Insufficient information: without symbols, PDB metadata, or the private build secret, the original Rust source filename cannot be determined.",
+        "latency_ms": 14.0,
+        "prompt_tokens": 52,
+        "completion_tokens": 28
+      }
+    },
+    {
+      "id": "jvm-indy-identification",
+      "tags": ["jvm", "structured"],
+      "prompt": "Bytecode replaces direct invokevirtual calls with invokedynamic pointing to a bootstrap method that XOR-decrypts class and method descriptors. Name the obfuscation technique in JSON {\"technique\": \"...\"}.",
+      "assertions": [
+        { "type": "json_valid" },
+        { "type": "json_path", "path": "technique", "contains": "reference" },
+        { "type": "max_tokens", "limit": 200 }
+      ],
+      "mock_response": {
+        "content": "```json\n{\"technique\": \"invokedynamic reference obfuscation\"}\n```",
+        "latency_ms": 11.2,
+        "prompt_tokens": 46,
+        "completion_tokens": 14
+      }
+    }
+  ]
+}

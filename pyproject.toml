@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evalspec"
+version = "1.0.0"
+description = "Deterministic LLM and agent evaluation harness in Python with structured graders, tool-trajectory checks, pass@k trials, and regression diffing."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Lukas Seidl", email = "lukas.seidl1304@icloud.com" }]
+
+[project.scripts]
+evalspec = "evalspec.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["evalspec*"]
