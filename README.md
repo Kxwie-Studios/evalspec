@@ -1,15 +1,23 @@
-# evalspec
-
-**LLM & agent evaluation harness** in Python.
-
-[![CI](https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/evalspec/ci.yml?branch=main&style=flat-square)](https://github.com/Kxwie-Studios/evalspec/actions)
-[![Release](https://img.shields.io/github/v/release/Kxwie-Studios/evalspec?style=flat-square)](https://github.com/Kxwie-Studios/evalspec/releases/latest)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-informational?style=flat-square)](#requirements)
-[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)](./LICENSE)
-
-Zero-dependency Python 3.11+ CLI, single-file `.pyz` release zipapp, and library for running deterministic LLM and multi-turn agent evaluations in CI. Supports OpenAI-compatible, native Anthropic, native Gemini, local Ollama, and offline mock providers, JSONL/CSV datasets, SQLite response caching, USD cost accounting, rubric judging (`llm_judge`), `pass^k` / `pass@k` reliability scoring, regression diffing, and interactive single-file HTML dashboards.
-
-Prebuilt zipapp (`evalspec-2.0.0.pyz`) is available on [Releases](https://github.com/Kxwie-Studios/evalspec/releases/latest). See [CHANGELOG.md](./CHANGELOG.md) and [SECURITY.md](./SECURITY.md). Includes an example reverse-engineering triage suite paired with [pe-lens](https://github.com/Kxwie-Studios/pe-lens).
+<div align="center">
+  <img src="./logo.svg" width="80" height="80" alt="evalspec logo" />
+  <h1>evalspec</h1>
+  <p><strong>Zero-dependency LLM and agent evaluation runner in Python</strong></p>
+  <p>
+    <a href="https://github.com/Kxwie-Studios/evalspec/releases/latest"><img src="https://img.shields.io/github/v/release/Kxwie-Studios/evalspec?style=flat-square" alt="Release" /></a>
+    <a href="https://github.com/Kxwie-Studios/evalspec/actions"><img src="https://img.shields.io/github/actions/workflow/status/Kxwie-Studios/evalspec/ci.yml?branch=main&style=flat-square" alt="CI" /></a>
+    <a href="#requirements"><img src="https://img.shields.io/badge/Python-3.11%2B-informational?style=flat-square" alt="Python 3.11+" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
+  </p>
+  <p>
+    Stdlib-only Python 3.11+ CLI, single-file <code>.pyz</code> zipapp, and library for running LLM and multi-turn agent evaluations in CI. Talks natively to OpenAI-compatible APIs, Anthropic, Gemini, Ollama, and offline mocks with SQLite caching, USD cost caps, regression diffing, and single-file HTML reports.
+  </p>
+  <p>
+    <a href="https://github.com/Kxwie-Studios/evalspec/releases/latest">Releases</a> ·
+    <a href="./CHANGELOG.md">Changelog</a> ·
+    <a href="./SECURITY.md">Security</a> ·
+    <a href="https://github.com/Kxwie-Studios/pe-lens">pe-lens</a>
+  </p>
+</div>
 
 ## Features
 
