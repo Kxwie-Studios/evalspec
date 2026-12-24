@@ -1,13 +1,32 @@
+import http.server
 import json
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from typing import Any
 
-from evalspec import diff_runs, load_suite, run_suite, validate_suite
+from evalspec import (
+    AnthropicProvider,
+    GeminiProvider,
+    MockProvider,
+    OllamaProvider,
+    OpenAICompatProvider,
+    Provider,
+    ResponseCache,
+    diff_runs,
+    estimate_cost_usd,
+    load_suite,
+    render_diff_html,
+    render_run_html,
+    run_suite,
+    validate_suite,
+)
 from evalspec.cli import main
 from evalspec.graders import grade_assertion
 from evalspec.models import EvalCase, EvalSuite, ProviderResponse, ToolCall
-from evalspec.providers import MockProvider, Provider
+from evalspec.report import format_run_markdown
 
 
 class FlakyProvider(Provider):
@@ -19,13 +38,49 @@ class FlakyProvider(Provider):
     def complete(self, case: EvalCase, system_prompt: str | None) -> ProviderResponse:
         self.calls += 1
         content = "OK" if self.calls % 2 == 0 else "NOPE"
-        return ProviderResponse(content=content, latency_ms=10.0, prompt_tokens=5, completion_tokens=2, model=self.model)
+        return ProviderResponse(content=content, latency_ms=10.0 * self.calls, prompt_tokens=5, completion_tokens=2, model=self.model)
+
+
+class FailingProvider(Provider):
+    def __init__(self) -> None:
+        self.name = "broken"
+        self.model = "broken-v1"
+
+    def complete(self, case: EvalCase, system_prompt: str | None) -> ProviderResponse:
+        raise RuntimeError("upstream 503 overloaded")
+
+
+class _StubHandler(http.server.BaseHTTPRequestHandler):
+    routes: dict[str, Any] = {}
+    calls: list[dict[str, Any]] = []
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8")
+        body = json.loads(raw) if raw else {}
+        self.calls.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        handler = self.routes.get(self.path)
+        if handler is None:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b'{"error":"not found"}')
+            return
+        status, resp_payload = handler(body, dict(self.headers))
+        encoded = json.dumps(resp_payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
 
 
 class EvalSpecTests(unittest.TestCase):
-    def test_all_core_graders(self) -> None:
+    def test_all_core_graders_and_strict_bool_int_semantics(self) -> None:
         resp = ProviderResponse(
-            content='```json\n{"verdict": "hardened", "score": 42, "nested": {"ok": true}}\n```',
+            content='```json\n{"verdict": "hardened", "score": 42, "flag": true, "nested": {"ok": true, "count": 1}}\n```',
             tool_calls=[
                 ToolCall("pe_lens_scan", {"path": "a.exe", "json": True}),
                 ToolCall("summarize", {"format": "json"}),
@@ -33,7 +88,8 @@ class EvalSpecTests(unittest.TestCase):
             latency_ms=45.0,
             prompt_tokens=30,
             completion_tokens=20,
-            model="test",
+            model="gpt-4.1-mini",
+            cost_usd=0.000044,
         )
 
         self.assertTrue(grade_assertion({"type": "json_valid"}, resp).passed)
@@ -50,7 +106,21 @@ class EvalSpecTests(unittest.TestCase):
                 resp,
             ).passed
         )
+        self.assertFalse(
+            grade_assertion(
+                {"type": "json_schema", "properties": {"flag": {"min": 0, "max": 5}}},
+                resp,
+            ).passed
+        )
+        self.assertFalse(
+            grade_assertion(
+                {"type": "json_schema", "properties": {"flag": {"enum": [1, 2]}}},
+                resp,
+            ).passed
+        )
         self.assertTrue(grade_assertion({"type": "json_path", "path": "nested.ok", "equals": True}, resp).passed)
+        self.assertFalse(grade_assertion({"type": "json_path", "path": "nested.ok", "equals": 1}, resp).passed)
+        self.assertFalse(grade_assertion({"type": "json_path", "path": "nested.count", "equals": True}, resp).passed)
         self.assertTrue(
             grade_assertion(
                 {
@@ -58,33 +128,64 @@ class EvalSpecTests(unittest.TestCase):
                     "required": ["pe_lens_scan", "summarize"],
                     "forbidden": ["exec_binary"],
                     "ordered": True,
-                    "args": {"pe_lens_scan": {"path": "a.exe"}},
+                    "args": {"pe_lens_scan": {"path": "a.exe", "json": True}},
                 },
+                resp,
+            ).passed
+        )
+        self.assertFalse(
+            grade_assertion(
+                {"type": "tool_calls", "args": {"pe_lens_scan": {"json": 1}}},
                 resp,
             ).passed
         )
         self.assertTrue(grade_assertion({"type": "max_latency_ms", "limit": 100}, resp).passed)
         self.assertTrue(grade_assertion({"type": "max_tokens", "limit": 60}, resp).passed)
         self.assertFalse(grade_assertion({"type": "max_tokens", "limit": 10}, resp).passed)
+        self.assertTrue(grade_assertion({"type": "max_cost_usd", "limit": 0.01}, resp).passed)
+        self.assertFalse(grade_assertion({"type": "max_cost_usd", "limit": 0.00001}, resp).passed)
         self.assertFalse(grade_assertion({"type": "not_contains", "value": "hardened"}, resp).passed)
+        bad_re = grade_assertion({"type": "regex", "pattern": "[unclosed"}, resp)
+        self.assertFalse(bad_re.passed)
+        self.assertIn("invalid regex", bad_re.detail)
 
-    def test_exact_and_regex_graders(self) -> None:
+    def test_exact_regex_and_llm_judge_graders(self) -> None:
         resp = ProviderResponse(content="  hello world  ")
         self.assertTrue(grade_assertion({"type": "exact", "value": "hello world"}, resp).passed)
         self.assertTrue(grade_assertion({"type": "exact", "value": "HELLO WORLD", "case_sensitive": False}, resp).passed)
         self.assertTrue(grade_assertion({"type": "regex", "pattern": r"hello\s+world"}, resp).passed)
 
-    def test_example_re_triage_suite_runs_cleanly(self) -> None:
+        judge = MockProvider(
+            fixtures={"judge:c1": {"content": '{"pass": true, "score": 0.92, "reason": "accurate summary"}'}}
+        )
+        case = EvalCase(id="c1", prompt="greet", assertions=[])
+        res = grade_assertion(
+            {"type": "llm_judge", "rubric": "Must greet cleanly", "min_score": 0.8},
+            resp,
+            judge_provider=judge,
+            case=case,
+        )
+        self.assertTrue(res.passed)
+        self.assertAlmostEqual(res.score or 0.0, 0.92, places=2)
+        self.assertFalse(grade_assertion({"type": "llm_judge", "rubric": "Must greet"}, resp).passed)
+
+    def test_example_re_triage_suite_runs_cleanly_including_multiturn(self) -> None:
         suite_path = Path(__file__).resolve().parent.parent / "examples" / "re_triage_suite.json"
         self.assertEqual(validate_suite(suite_path), [])
         suite = load_suite(suite_path)
-        result = run_suite(suite, MockProvider(), trials=2, workers=2)
-        self.assertEqual(result.total_cases, 4)
-        self.assertEqual(result.passed_cases, 4)
+        result = run_suite(suite, MockProvider(model="gpt-4.1-mini"), trials=2, workers=3)
+        self.assertEqual(result.total_cases, 5)
+        self.assertEqual(result.passed_cases, 5)
         self.assertEqual(result.pass_rate, 1.0)
+        self.assertEqual(result.mean_trial_pass_rate, 1.0)
         self.assertEqual(result.pass_at_k_rate, 1.0)
+        self.assertGreater(result.total_cost_usd, 0.0)
+        mt_case = next(c for c in result.cases if c.id == "agent-multiturn-pe-verify")
+        self.assertEqual(mt_case.trials[0].turns, 2)
+        self.assertEqual(mt_case.trials[0].tool_calls[0].name, "pe_lens_scan")
+        self.assertIn('"verdict": "clean"', mt_case.trials[0].output)
 
-    def test_pass_at_k_distinguishes_flaky_trials(self) -> None:
+    def test_pass_at_k_linear_percentile_and_error_isolation(self) -> None:
         suite = EvalSuite(
             name="flaky",
             cases=[EvalCase(id="c1", prompt="ping", assertions=[{"type": "exact", "value": "OK"}])],
@@ -94,63 +195,291 @@ class EvalSpecTests(unittest.TestCase):
         self.assertEqual(result.cases[0].pass_rate, 0.5)
         self.assertTrue(result.cases[0].pass_at_k)
         self.assertEqual(result.pass_rate, 0.0)
+        self.assertEqual(result.mean_trial_pass_rate, 0.5)
         self.assertEqual(result.pass_at_k_rate, 1.0)
+        self.assertAlmostEqual(result.p50_latency_ms, 15.0, places=2)
 
-    def test_diff_detects_regressions_and_improvements(self) -> None:
+        err_result = run_suite(suite, FailingProvider(), trials=1, workers=1)
+        self.assertEqual(err_result.passed_cases, 0)
+        self.assertEqual(err_result.error_trials, 1)
+        self.assertIn("503", err_result.cases[0].trials[0].error or "")
+
+        empty_override = MockProvider(fixtures={"c1": {}})
+        c_with_mock = EvalCase(
+            id="c1",
+            prompt="p",
+            assertions=[{"type": "exact", "value": "OK"}],
+            mock_response={"content": "OK"},
+        )
+        self.assertEqual(empty_override.complete(c_with_mock, None).content, "")
+
+    def test_datasets_cache_and_markdown_escaping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            jsonl = tmp_dir / "rows.jsonl"
+            jsonl.write_text(
+                json.dumps({"id": "j1", "topic": "PE32+", "mock_content": "PE32+ header"}) + "\n",
+                encoding="utf-8",
+            )
+            suite_file = tmp_dir / "suite.json"
+            suite_file.write_text(
+                json.dumps(
+                    {
+                        "name": "ds-suite",
+                        "dataset": "rows.jsonl",
+                        "case_template": {
+                            "id": "{{id}}",
+                            "prompt": "Explain {{topic}}",
+                            "assertions": [{"type": "contains", "value": "{{topic}}"}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_suite(suite_file), [])
+            suite = load_suite(suite_file)
+            self.assertEqual(len(suite.cases), 1)
+            self.assertEqual(suite.cases[0].prompt, "Explain PE32+")
+
+            csv_file = tmp_dir / "rows.csv"
+            csv_file.write_text(
+                "id,prompt,expected,tags,mock_content\ncsv1,Say hi|bye,hi|bye,\"tag1,tag2\",hi|bye\n",
+                encoding="utf-8",
+            )
+            csv_suite_file = tmp_dir / "csv_suite.json"
+            csv_suite_file.write_text(json.dumps({"name": "csv-suite", "dataset": "rows.csv"}), encoding="utf-8")
+            csv_suite = load_suite(csv_suite_file)
+            cache_db = tmp_dir / "cache.sqlite"
+            with ResponseCache(cache_db) as cache:
+                r1 = run_suite(csv_suite, MockProvider(), trials=1, workers=1, cache=cache)
+                self.assertEqual(r1.cached_trials, 0)
+                r2 = run_suite(csv_suite, MockProvider(), trials=1, workers=1, cache=cache)
+                self.assertEqual(r2.cached_trials, 1)
+                self.assertEqual(r2.passed_cases, 1)
+
+            pipe_case = EvalCase(
+                id="pipe|id",
+                prompt="p",
+                assertions=[{"type": "regex", "pattern": "foo|bar"}],
+                mock_response={"content": "nope"},
+            )
+            pipe_res = run_suite(EvalSuite(name="pipe|suite", cases=[pipe_case]), MockProvider())
+            md = format_run_markdown(pipe_res)
+            self.assertIn(r"foo\|bar", md)
+            self.assertIn(r"pipe\|id", md)
+
+    def test_diff_detects_regressions_partial_added_removed_and_html(self) -> None:
         baseline = {
             "suite": "s",
             "model": "v1",
             "pass_rate": 0.5,
+            "mean_trial_pass_rate": 0.625,
             "p50_latency_ms": 100.0,
+            "total_tokens": 100,
+            "total_cost_usd": 0.002,
             "cases": [
-                {"id": "a", "passed": True},
-                {"id": "b", "passed": False},
+                {"id": "a", "passed": True, "pass_rate": 1.0, "avg_latency_ms": 50.0, "total_tokens": 40},
+                {"id": "b", "passed": False, "pass_rate": 0.0, "avg_latency_ms": 50.0, "total_tokens": 30},
+                {"id": "flaky", "passed": False, "pass_rate": 0.75, "avg_latency_ms": 50.0, "total_tokens": 20},
+                {"id": "old", "passed": True, "pass_rate": 1.0, "avg_latency_ms": 10.0, "total_tokens": 10},
             ],
         }
         candidate = {
             "suite": "s",
             "model": "v2",
             "pass_rate": 0.5,
+            "mean_trial_pass_rate": 0.5625,
             "p50_latency_ms": 80.0,
+            "total_tokens": 120,
+            "total_cost_usd": 0.003,
             "cases": [
-                {"id": "a", "passed": False},
-                {"id": "b", "passed": True},
+                {"id": "a", "passed": False, "pass_rate": 0.0, "avg_latency_ms": 40.0, "total_tokens": 45},
+                {"id": "b", "passed": True, "pass_rate": 1.0, "avg_latency_ms": 40.0, "total_tokens": 35},
+                {"id": "flaky", "passed": False, "pass_rate": 0.25, "avg_latency_ms": 40.0, "total_tokens": 25},
+                {"id": "new_case", "passed": True, "pass_rate": 1.0, "avg_latency_ms": 15.0, "total_tokens": 15},
             ],
         }
         diff = diff_runs(baseline, candidate)
         self.assertEqual(diff.regressions, ["a"])
         self.assertEqual(diff.improvements, ["b"])
+        self.assertEqual(diff.partial_regressions, ["flaky"])
+        self.assertEqual(diff.added_cases, ["new_case"])
+        self.assertEqual(diff.removed_cases, ["old"])
         self.assertEqual(diff.p50_latency_delta_ms, -20.0)
+        self.assertEqual(diff.total_tokens_delta, 20)
 
-    def test_cli_run_and_diff_exit_codes(self) -> None:
+        diff_html = render_diff_html(baseline, candidate, diff)
+        self.assertIn("evalspec", diff_html)
+        self.assertIn("new_case", diff_html)
+
+    def test_http_providers_retries_null_usage_anthropic_and_gemini(self) -> None:
+        attempts = {"openai": 0}
+
+        def openai_route(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            attempts["openai"] += 1
+            if attempts["openai"] == 1:
+                return 429, {"error": "rate_limit"}
+            self.assertNotIn("temperature", body)
+            return 200, {
+                "model": "gpt-4.1-mini",
+                "choices": [{"message": {"content": "hello openai", "tool_calls": None}}],
+                "usage": None,
+            }
+
+        def ollama_route(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            return 200, {
+                "model": "qwen2.5:14b",
+                "message": {"content": "hello ollama", "tool_calls": []},
+                "prompt_eval_count": 20,
+                "eval_count": 10,
+            }
+
+        def anthropic_route(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            return 200, {
+                "model": "claude-sonnet-4-20250514",
+                "content": [
+                    {"type": "text", "text": "hello claude"},
+                    {"type": "tool_use", "id": "tu_1", "name": "scan", "input": {"path": "x.exe"}},
+                ],
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+            }
+
+        def gemini_route(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            return 200, {
+                "modelVersion": "gemini-2.5-flash",
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "hello gemini"},
+                                {"functionCall": {"name": "scan", "args": {"path": "y.exe"}}},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 80, "candidatesTokenCount": 40},
+            }
+
+        _StubHandler.calls = []
+        _StubHandler.routes = {
+            "/v1/chat/completions": openai_route,
+            "/api/chat": ollama_route,
+            "/v1/messages": anthropic_route,
+            "/v1beta/models/gemini-2.5-flash:generateContent": gemini_route,
+        }
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            case = EvalCase(id="h1", prompt="hi", assertions=[])
+            oa = OpenAICompatProvider(
+                model="gpt-4.1-mini",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key_env="UNSET_LOCAL_KEY",
+                temperature=None,
+                retry_base_s=0.01,
+            )
+            r_oa = oa.complete(case, None)
+            self.assertEqual(r_oa.content, "hello openai")
+            self.assertEqual(attempts["openai"], 2)
+
+            ol = OllamaProvider(model="qwen2.5:14b", base_url=f"http://127.0.0.1:{port}")
+            r_ol = ol.complete(case, None)
+            self.assertEqual(r_ol.content, "hello ollama")
+            self.assertEqual(r_ol.prompt_tokens, 20)
+
+            an = AnthropicProvider(model="claude-sonnet-4", base_url=f"http://127.0.0.1:{port}", api_key_env="")
+            r_an = an.complete(case, "sys")
+            self.assertEqual(r_an.content, "hello claude")
+            self.assertEqual(r_an.tool_calls[0].name, "scan")
+            self.assertGreater(r_an.cost_usd, 0.0)
+
+            gm = GeminiProvider(model="gemini-2.5-flash", base_url=f"http://127.0.0.1:{port}", api_key_env="")
+            r_gm = gm.complete(case, "sys")
+            self.assertEqual(r_gm.content, "hello gemini")
+            self.assertEqual(r_gm.tool_calls[0].arguments["path"], "y.exe")
+            self.assertGreater(r_gm.cost_usd, 0.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        with self.assertRaises(ValueError):
+            OpenAICompatProvider(model="m", base_url="file:///etc/passwd", api_key_env="")
+
+        self.assertGreater(estimate_cost_usd("gpt-4.1", 1000, 1000), 0.0)
+
+    def test_cli_run_html_diff_github_summary_and_exit_codes(self) -> None:
         suite_path = Path(__file__).resolve().parent.parent / "examples" / "re_triage_suite.json"
         with tempfile.TemporaryDirectory() as tmp:
-            base_out = Path(tmp) / "base.json"
-            cand_out = Path(tmp) / "cand.json"
-            bad_fixtures = Path(tmp) / "bad.json"
+            tmp_dir = Path(tmp)
+            base_out = tmp_dir / "base.json"
+            cand_out = tmp_dir / "cand.json"
+            run_html = tmp_dir / "run.html"
+            diff_html = tmp_dir / "diff.html"
+            gh_summary = tmp_dir / "gh_summary.md"
+            bad_fixtures = tmp_dir / "bad.json"
             bad_fixtures.write_text(json.dumps({"packed-pe-json": {"content": "not json"}}), encoding="utf-8")
 
-            rc_ok = main(["run", str(suite_path), "--provider", "mock", "--out", str(base_out), "--min-pass-rate", "1.0"])
-            self.assertEqual(rc_ok, 0)
+            prev_gh = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = str(gh_summary)
+            try:
+                rc_ok = main(
+                    [
+                        "run",
+                        str(suite_path),
+                        "--provider",
+                        "mock",
+                        "--out",
+                        str(base_out),
+                        "--html",
+                        str(run_html),
+                        "--min-pass-rate",
+                        "1.0",
+                        "--github-summary",
+                    ]
+                )
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(run_html.exists())
+                self.assertIn("evalspec", run_html.read_text(encoding="utf-8"))
+                self.assertIn("### evalspec:", gh_summary.read_text(encoding="utf-8"))
 
-            rc_fail = main(
-                [
-                    "run",
-                    str(suite_path),
-                    "--provider",
-                    "mock",
-                    "--fixtures",
-                    str(bad_fixtures),
-                    "--out",
-                    str(cand_out),
-                    "--min-pass-rate",
-                    "1.0",
-                ]
-            )
-            self.assertEqual(rc_fail, 1)
+                rc_fail = main(
+                    [
+                        "run",
+                        str(suite_path),
+                        "--provider",
+                        "mock",
+                        "--fixtures",
+                        str(bad_fixtures),
+                        "--out",
+                        str(cand_out),
+                        "--min-pass-rate",
+                        "1.0",
+                    ]
+                )
+                self.assertEqual(rc_fail, 1)
 
-            rc_reg = main(["diff", str(base_out), str(cand_out), "--fail-on-regression"])
-            self.assertEqual(rc_reg, 1)
+                rc_reg = main(
+                    [
+                        "diff",
+                        str(base_out),
+                        str(cand_out),
+                        "--fail-on-regression",
+                        "--html",
+                        str(diff_html),
+                    ]
+                )
+                self.assertEqual(rc_reg, 1)
+                self.assertTrue(diff_html.exists())
+
+                rc_missing = main(["diff", str(tmp_dir / "missing.json"), str(cand_out)])
+                self.assertEqual(rc_missing, 1)
+            finally:
+                if prev_gh is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = prev_gh
 
 
 if __name__ == "__main__":

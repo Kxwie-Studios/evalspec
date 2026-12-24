@@ -108,6 +108,60 @@
         "prompt_tokens": 46,
         "completion_tokens": 14
       }
+    },
+    {
+      "id": "agent-multiturn-pe-verify",
+      "tags": ["agent", "pe", "multiturn"],
+      "max_turns": 3,
+      "prompt": "Check whether target.exe has a valid Authenticode signature and inspect its .text entropy using pe_lens_scan before returning JSON {\"verdict\": \"...\", \"signed\": bool}.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "pe_lens_scan",
+            "description": "Run static PE32+ analysis on a binary path.",
+            "parameters": {
+              "type": "object",
+              "properties": { "path": { "type": "string" } },
+              "required": ["path"]
+            }
+          }
+        }
+      ],
+      "mock_tools": {
+        "pe_lens_scan": {
+          "score": 14,
+          "verdict": "clean",
+          "authenticode": { "signer": "Kiwi Tweaks", "valid": true },
+          "text_entropy": 6.12
+        }
+      },
+      "assertions": [
+        { "type": "tool_calls", "required": ["pe_lens_scan"], "args": { "pe_lens_scan": { "path": "target.exe" } } },
+        { "type": "json_valid" },
+        { "type": "json_path", "path": "verdict", "equals": "clean" },
+        { "type": "json_path", "path": "signed", "equals": true },
+        { "type": "max_cost_usd", "limit": 0.05 }
+      ],
+      "mock_response": {
+        "turns": [
+          {
+            "content": "",
+            "tool_calls": [
+              { "name": "pe_lens_scan", "arguments": { "path": "target.exe" } }
+            ],
+            "latency_ms": 15.0,
+            "prompt_tokens": 72,
+            "completion_tokens": 18
+          },
+          {
+            "content": "{\"verdict\": \"clean\", \"signed\": true}",
+            "latency_ms": 16.5,
+            "prompt_tokens": 118,
+            "completion_tokens": 14
+          }
+        ]
+      }
     }
   ]
 }

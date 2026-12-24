@@ -7,17 +7,18 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-informational?style=flat-square)](#requirements)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)](./LICENSE)
 
-Zero-dependency Python 3.11+ CLI and library for running deterministic LLM and agent evaluations in CI. Supports declarative JSON test suites, structured JSON/schema/path assertions, agent tool-call trajectory checks, multi-trial `pass@k` reliability scoring, OpenAI-compatible and local Ollama providers, and baseline-vs-candidate regression diffing.
+Zero-dependency Python 3.11+ CLI, single-file `.pyz` release zipapp, and library for running deterministic LLM and multi-turn agent evaluations in CI. Supports OpenAI-compatible, native Anthropic, native Gemini, local Ollama, and offline mock providers, JSONL/CSV datasets, SQLite response caching, USD cost accounting, rubric judging (`llm_judge`), `pass^k` / `pass@k` reliability scoring, regression diffing, and interactive single-file HTML dashboards.
 
-See [Releases](https://github.com/Kxwie-Studios/evalspec/releases/latest), [CHANGELOG.md](./CHANGELOG.md), and [SECURITY.md](./SECURITY.md). Includes an example reverse-engineering triage suite paired with [pe-lens](https://github.com/Kxwie-Studios/pe-lens).
+Prebuilt zipapp (`evalspec-2.0.0.pyz`) is available on [Releases](https://github.com/Kxwie-Studios/evalspec/releases/latest). See [CHANGELOG.md](./CHANGELOG.md) and [SECURITY.md](./SECURITY.md). Includes an example reverse-engineering triage suite paired with [pe-lens](https://github.com/Kxwie-Studios/pe-lens).
 
 ## Features
 
-- **Zero mandatory dependencies**: Pure Python 3.11+ standard library (`urllib`, `concurrent.futures`, `dataclasses`).
-- **Deterministic graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, `json_schema`, `json_path`, `tool_calls` (required/ordered/forbidden tools and argument assertions), `max_latency_ms`, and `max_tokens`.
-- **Multi-trial reliability**: Run `--trials K` per case to compute `pass@k` and mean pass rates across non-deterministic model outputs.
-- **Provider adapters**: Built-in `openai` (any OpenAI-compatible endpoint: OpenAI, OpenRouter, vLLM, LM Studio), `ollama` (local inference), and `mock` (offline deterministic CI replay).
-- **Regression gating**: Compare saved JSON runs with `evalspec diff baseline.json candidate.json --fail-on-regression` to catch regressions in CI.
+- **Zero external dependencies**: Pure Python 3.11+ standard library (`urllib`, `sqlite3`, `csv`, `concurrent.futures`, `dataclasses`).
+- **5 Provider Adapters**: `openai` (OpenAI, OpenRouter, vLLM, LM Studio — keyless on localhost), `anthropic` (Messages API), `gemini` (`generateContent`), `ollama` (local inference), and `mock` (offline deterministic CI replay), all with automatic `429`/`5xx` exponential-backoff retries and per-trial error isolation.
+- **Deterministic & Rubric Graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, `json_schema`, `json_path`, `tool_calls` (required/ordered/forbidden tools and strict-typed arguments), `max_latency_ms`, `max_tokens`, `max_cost_usd`, and `llm_judge`.
+- **Multi-Turn Agent Tool Loops**: Configure `max_turns` + `mock_tools` to run deterministic multi-turn tool-calling agent loops and assert over the full cross-turn tool trajectory.
+- **Interactive HTML Dashboards (`--html`)**: Export single-file dark/light HTML reports for both `evalspec run` (KPI cards, latency/reliability SVG chart, tag/status filters, expandable trial outputs & assertions) and `evalspec diff` (side-by-side baseline vs candidate comparison).
+- **Datasets, Caching & CI Gating**: Expand `.jsonl` / `.csv` datasets with `{{var}}` templates, cache responses in SQLite (`--cache`), enforce `--min-pass-rate`, `--max-cost-usd`, `--fail-on-regression`, and write GitHub Actions summaries with `--github-summary`.
 
 ## Requirements
 
@@ -25,7 +26,7 @@ See [Releases](https://github.com/Kxwie-Studios/evalspec/releases/latest), [CHAN
 
 ## Usage
 
-Run directly without installation or install in editable mode:
+Run directly from source, via the release `evalspec-2.0.0.pyz` zipapp, or install in editable mode:
 
 ```bash
 pip install -e .
@@ -34,43 +35,25 @@ pip install -e .
 ### Validate & run a suite
 
 ```bash
-# Offline deterministic run against the included reverse-engineering triage suite
+# Offline deterministic run with JSON + interactive HTML dashboard
 python -m evalspec validate examples/re_triage_suite.json
-python -m evalspec run examples/re_triage_suite.json --provider mock --out baseline.json
+python -m evalspec run examples/re_triage_suite.json --provider mock --out baseline.json --html report.html
 
-# Run against a local Ollama model
+# Native Anthropic or Gemini with SQLite cache and cost budget gate
+export ANTHROPIC_API_KEY="sk-ant-..."
+python -m evalspec run examples/re_triage_suite.json --provider anthropic --model claude-sonnet-4 --trials 3 --cache .evalcache.db --max-cost-usd 0.50 --out candidate.json
+
+export GEMINI_API_KEY="..."
+python -m evalspec run examples/re_triage_suite.json --provider gemini --model gemini-2.5-flash --html report.html
+
+# Local Ollama model
 python -m evalspec run examples/re_triage_suite.json --provider ollama --model qwen2.5:14b --trials 3 --out candidate.json
-
-# Run against an OpenAI-compatible API
-export OPENAI_API_KEY="sk-..."
-python -m evalspec run examples/re_triage_suite.json --provider openai --model gpt-4.1-mini --min-pass-rate 0.9 --out candidate.json
 ```
 
-### Diff two runs for regressions
+### Diff two runs & generate a side-by-side HTML diff report
 
 ```bash
-python -m evalspec diff baseline.json candidate.json --fail-on-regression --markdown
-```
-
-## Suite Format
-
-```json
-{
-  "name": "re-triage",
-  "system": "You are a binary analysis assistant. Return strict JSON.",
-  "cases": [
-    {
-      "id": "packed-pe-verdict",
-      "prompt": "Classify a PE32+ binary with RWX .upx0 (entropy 7.81), 1 TLS callback, and 2 imports.",
-      "assertions": [
-        { "type": "json_valid" },
-        { "type": "json_schema", "required": ["verdict", "confidence"], "properties": { "verdict": { "enum": ["packed-or-obfuscated", "hardened", "clean"] } } },
-        { "type": "json_path", "path": "verdict", "equals": "packed-or-obfuscated" },
-        { "type": "max_latency_ms", "limit": 5000 }
-      ]
-    }
-  ]
-}
+python -m evalspec diff baseline.json candidate.json --fail-on-regression --html diff.html --markdown --github-summary
 ```
 
 ## Testing

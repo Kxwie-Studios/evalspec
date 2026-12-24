@@ -2,7 +2,7 @@ import json
 import re
 from typing import Any
 
-from .models import AssertionResult, ProviderResponse
+from .models import AssertionResult, EvalCase, ProviderResponse
 
 KNOWN_GRADERS = {
     "exact",
@@ -15,6 +15,8 @@ KNOWN_GRADERS = {
     "tool_calls",
     "max_latency_ms",
     "max_tokens",
+    "max_cost_usd",
+    "llm_judge",
 }
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -33,6 +35,20 @@ def extract_json(text: str) -> tuple[bool, Any]:
         except json.JSONDecodeError:
             return False, None
     return False, None
+
+
+def _strict_equals(lhs: Any, rhs: Any) -> bool:
+    if isinstance(lhs, bool) != isinstance(rhs, bool):
+        return False
+    if isinstance(lhs, dict) and isinstance(rhs, dict):
+        if lhs.keys() != rhs.keys():
+            return False
+        return all(_strict_equals(lhs[k], rhs[k]) for k in lhs)
+    if isinstance(lhs, list) and isinstance(rhs, list):
+        if len(lhs) != len(rhs):
+            return False
+        return all(_strict_equals(a, b) for a, b in zip(lhs, rhs))
+    return bool(lhs == rhs)
 
 
 def _resolve_path(obj: Any, path: str) -> tuple[bool, Any]:
@@ -69,7 +85,68 @@ def _matches_type(value: Any, expected: str) -> bool:
     return False
 
 
-def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> AssertionResult:
+def _grade_llm_judge(
+    spec: dict[str, Any],
+    response: ProviderResponse,
+    judge_provider: Any,
+    case: EvalCase | None,
+) -> AssertionResult:
+    rubric = str(spec.get("rubric", "")).strip()
+    if not rubric:
+        return AssertionResult("llm_judge", False, "llm_judge requires a non-empty 'rubric'")
+    if judge_provider is None:
+        return AssertionResult("llm_judge", False, "no judge provider configured (pass --judge-provider)")
+    min_score = float(spec.get("min_score", 0.7))
+    prompt_text = case.prompt if case is not None else ""
+    judge_prompt = (
+        "Grade the candidate assistant response strictly against the rubric.\n"
+        "Return JSON only: {\"pass\": true|false, \"score\": 0.0-1.0, \"reason\": \"short explanation\"}.\n\n"
+        f"User prompt:\n{prompt_text}\n\n"
+        f"Rubric:\n{rubric}\n\n"
+        f"Candidate output:\n{response.content}"
+    )
+    judge_case = EvalCase(
+        id=f"judge:{case.id if case else 'inline'}",
+        prompt=judge_prompt,
+        assertions=[],
+        mock_response=spec.get("mock_judge_response"),
+    )
+    try:
+        jresp = judge_provider.complete(
+            judge_case,
+            "You are a strict evaluation judge. Respond with valid JSON only.",
+        )
+    except Exception as err:
+        return AssertionResult("llm_judge", False, f"judge provider failed: {err}")
+
+    ok_json, parsed = extract_json(jresp.content)
+    if not ok_json or not isinstance(parsed, dict):
+        return AssertionResult("llm_judge", False, "judge output is not valid JSON object")
+    raw_score = parsed.get("score")
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        raw_pass = parsed.get("pass")
+        if not isinstance(raw_pass, bool):
+            return AssertionResult("llm_judge", False, "judge JSON missing numeric 'score' or boolean 'pass'")
+        score = 1.0 if raw_pass else 0.0
+    else:
+        score = max(0.0, min(1.0, float(raw_score)))
+    explicit_pass = parsed.get("pass")
+    passed = score >= min_score and (explicit_pass is not False)
+    reason = str(parsed.get("reason", "")).strip() or f"score={score:.2f}"
+    return AssertionResult(
+        "llm_judge",
+        passed,
+        f"score={score:.2f} (min {min_score:.2f}): {reason}",
+        score=score,
+    )
+
+
+def grade_assertion(
+    spec: dict[str, Any],
+    response: ProviderResponse,
+    judge_provider: Any = None,
+    case: EvalCase | None = None,
+) -> AssertionResult:
     grader = str(spec.get("type", "")).strip()
     text = response.content
 
@@ -100,7 +177,10 @@ def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> Asserti
     if grader == "regex":
         pattern = str(spec.get("pattern", ""))
         flags = re.IGNORECASE if spec.get("ignore_case", False) else 0
-        ok = re.search(pattern, text, flags) is not None
+        try:
+            ok = re.search(pattern, text, flags) is not None
+        except re.error as err:
+            return AssertionResult(grader, False, f"invalid regex /{pattern}/: {err}")
         return AssertionResult(grader, ok, f"matched /{pattern}/" if ok else f"did not match /{pattern}/")
 
     if grader == "json_valid":
@@ -117,17 +197,27 @@ def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> Asserti
             return AssertionResult(grader, False, f"missing required keys: {', '.join(missing)}")
         props = spec.get("properties", {})
         for key, rules in props.items():
-            if key not in parsed:
+            if key not in parsed or not isinstance(rules, dict):
                 continue
             val = parsed[key]
             if "type" in rules and not _matches_type(val, rules["type"]):
                 return AssertionResult(grader, False, f"key '{key}' failed type {rules['type']}")
-            if "enum" in rules and val not in rules["enum"]:
+            if "enum" in rules and not any(_strict_equals(val, cand) for cand in rules["enum"]):
                 return AssertionResult(grader, False, f"key '{key}' value {val!r} not in {rules['enum']!r}")
-            if "min" in rules and isinstance(val, (int, float)) and val < rules["min"]:
-                return AssertionResult(grader, False, f"key '{key}' value {val} < min {rules['min']}")
-            if "max" in rules and isinstance(val, (int, float)) and val > rules["max"]:
-                return AssertionResult(grader, False, f"key '{key}' value {val} > max {rules['max']}")
+            if "min" in rules:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    return AssertionResult(grader, False, f"key '{key}' expected numeric value for min")
+                if val < rules["min"]:
+                    return AssertionResult(grader, False, f"key '{key}' value {val} < min {rules['min']}")
+            if "max" in rules:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    return AssertionResult(grader, False, f"key '{key}' expected numeric value for max")
+                if val > rules["max"]:
+                    return AssertionResult(grader, False, f"key '{key}' value {val} > max {rules['max']}")
+            if "min_length" in rules and isinstance(val, (str, list)) and len(val) < int(rules["min_length"]):
+                return AssertionResult(grader, False, f"key '{key}' length {len(val)} < {rules['min_length']}")
+            if "max_length" in rules and isinstance(val, (str, list)) and len(val) > int(rules["max_length"]):
+                return AssertionResult(grader, False, f"key '{key}' length {len(val)} > {rules['max_length']}")
         return AssertionResult(grader, True, "schema satisfied")
 
     if grader == "json_path":
@@ -139,7 +229,7 @@ def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> Asserti
         if not found:
             return AssertionResult(grader, False, f"path '{path}' not found")
         if "equals" in spec:
-            eq = value == spec["equals"]
+            eq = _strict_equals(value, spec["equals"])
             return AssertionResult(
                 grader,
                 eq,
@@ -147,11 +237,12 @@ def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> Asserti
             )
         if "contains" in spec:
             target = spec["contains"]
-            has = (
-                (str(target).lower() in value.lower())
-                if isinstance(value, str)
-                else (isinstance(value, list) and target in value)
-            )
+            if isinstance(value, str):
+                has = str(target).lower() in value.lower()
+            elif isinstance(value, list):
+                has = any(_strict_equals(item, target) for item in value)
+            else:
+                has = False
             return AssertionResult(
                 grader,
                 has,
@@ -191,7 +282,10 @@ def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> Asserti
             if not matching:
                 return AssertionResult(grader, False, f"tool '{tool_name}' was never called")
             matched_one = any(
-                all(tc.arguments.get(k) == v for k, v in expected_args.items())
+                all(
+                    k in tc.arguments and _strict_equals(tc.arguments[k], v)
+                    for k, v in expected_args.items()
+                )
                 for tc in matching
             )
             if not matched_one:
@@ -220,5 +314,17 @@ def grade_assertion(spec: dict[str, Any], response: ProviderResponse) -> Asserti
             ok,
             f"{total} tokens <= {limit}" if ok else f"{total} tokens exceeded {limit}",
         )
+
+    if grader == "max_cost_usd":
+        limit = float(spec.get("limit", 0.0))
+        ok = response.cost_usd <= limit
+        return AssertionResult(
+            grader,
+            ok,
+            f"${response.cost_usd:.6f} <= ${limit:.6f}" if ok else f"${response.cost_usd:.6f} exceeded ${limit:.6f}",
+        )
+
+    if grader == "llm_judge":
+        return _grade_llm_judge(spec, response, judge_provider, case)
 
     return AssertionResult(grader or "unknown", False, f"unsupported grader type: {grader!r}")
