@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +23,7 @@ class DiffReport:
     mean_trial_pass_rate_delta: float = 0.0
     total_tokens_delta: int = 0
     total_cost_delta_usd: float = 0.0
+    mcnemar_p_value: float = 1.0
     case_deltas: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -31,9 +33,20 @@ def _case_rate(case: dict[str, Any]) -> float:
     return 1.0 if bool(case.get("passed")) else 0.0
 
 
+def _exact_mcnemar_p_value(b_only: int, c_only: int) -> float:
+    n = b_only + c_only
+    if n == 0:
+        return 1.0
+    k = min(b_only, c_only)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
+    return min(1.0, 2.0 * tail)
+
+
 def diff_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> DiffReport:
-    base_map = {str(c["id"]): c for c in baseline.get("cases", [])}
-    cand_map = {str(c["id"]): c for c in candidate.get("cases", [])}
+    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
+        raise ValueError("baseline and candidate reports must be JSON objects")
+    base_map = {str(c["id"]): c for c in baseline.get("cases", []) if isinstance(c, dict) and "id" in c}
+    cand_map = {str(c["id"]): c for c in candidate.get("cases", []) if isinstance(c, dict) and "id" in c}
 
     regressions: list[str] = []
     improvements: list[str] = []
@@ -97,11 +110,9 @@ def diff_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> DiffReport
         elif cand_r < base_r - 1e-9:
             partial_regressions.append(cid)
             status = "partial_regression"
-            unchanged_fail += 1
         elif cand_r > base_r + 1e-9:
             partial_improvements.append(cid)
             status = "partial_improvement"
-            unchanged_fail += 1
         elif cand_ok:
             unchanged_pass += 1
             status = "unchanged_pass"
@@ -137,6 +148,7 @@ def diff_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> DiffReport
     cand_toks = int(candidate.get("total_tokens", 0))
     base_cost = float(baseline.get("total_cost_usd", 0.0))
     cand_cost = float(candidate.get("total_cost_usd", 0.0))
+    p_val = _exact_mcnemar_p_value(len(regressions), len(improvements))
 
     return DiffReport(
         suite=str(candidate.get("suite", baseline.get("suite", "unknown"))),
@@ -157,5 +169,6 @@ def diff_runs(baseline: dict[str, Any], candidate: dict[str, Any]) -> DiffReport
         mean_trial_pass_rate_delta=cand_mean - base_mean,
         total_tokens_delta=cand_toks - base_toks,
         total_cost_delta_usd=cand_cost - base_cost,
+        mcnemar_p_value=round(p_val, 6),
         case_deltas=case_deltas,
     )

@@ -21,12 +21,11 @@
 
 ## Features
 
-- **Zero external dependencies**: Pure Python 3.11+ standard library (`urllib`, `sqlite3`, `csv`, `concurrent.futures`, `dataclasses`).
-- **5 Provider Adapters**: `openai` (OpenAI, OpenRouter, vLLM, LM Studio — keyless on localhost), `anthropic` (Messages API), `gemini` (`generateContent`), `ollama` (local inference), and `mock` (offline deterministic CI replay), all with automatic `429`/`5xx` exponential-backoff retries and per-trial error isolation.
-- **Deterministic & Rubric Graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, `json_schema`, `json_path`, `tool_calls` (required/ordered/forbidden tools and strict-typed arguments), `max_latency_ms`, `max_tokens`, `max_cost_usd`, and `llm_judge`.
-- **Multi-Turn Agent Tool Loops**: Configure `max_turns` + `mock_tools` to run deterministic multi-turn tool-calling agent loops and assert over the full cross-turn tool trajectory.
-- **Interactive HTML Dashboards (`--html`)**: Export single-file dark/light HTML reports for both `evalspec run` (KPI cards, latency/reliability SVG chart, tag/status filters, expandable trial outputs & assertions) and `evalspec diff` (side-by-side baseline vs candidate comparison).
-- **Datasets, Caching & CI Gating**: Expand `.jsonl` / `.csv` datasets with `{{var}}` templates, cache responses in SQLite (`--cache`), enforce `--min-pass-rate`, `--max-cost-usd`, `--fail-on-regression`, and write GitHub Actions summaries with `--github-summary`.
+- **Zero external dependencies**: Pure Python 3.11+ standard library (`urllib`, `sqlite3`, `tomllib`, `csv`, `xml.etree`, `concurrent.futures`).
+- **6 Provider Adapters**: `openai` (Chat Completions), `openai-responses` (`/v1/responses` with reasoning tokens), `anthropic` (Messages API with HTTP 529 retry), `gemini` (`generateContent` with merged parallel tool calls, `thought` filtering, and `thoughtSignature`), `ollama` (multi-turn `/api/chat` with tool calls), and `mock` (offline deterministic CI replay), all with jittered exponential backoff and HTTP-date `Retry-After`.
+- **Recursive JSON Schema & Rubric Graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, recursive Draft 2020-12 `json_schema`, `json_path`, `tool_calls`, `max_latency_ms`, `max_tokens`, `max_cost_usd`, and cached/cost-tracked `llm_judge`.
+- **Multi-Turn Traces & Matrix Runs**: Record turn-by-turn agent tool loops (`max_turns` + `mock_tools`), compare models side-by-side with `evalspec matrix`, and scaffold suites + CI workflows with `evalspec init --ci`.
+- **Interactive HTML Dashboards & CI Exports**: Single-file dark/light HTML reports for `run` (turn-by-turn traces + live filter), `diff` (all-trial side-by-side comparison + McNemar p-value), and `matrix` (Pareto cost-vs-accuracy chart), plus `--junit`, `--sarif`, `--github-summary`, `.toml`/`.json` suites, and `--min-confidence` / `--fail-on-error` gates.
 
 ## Requirements
 
@@ -34,7 +33,7 @@
 
 ## Usage
 
-Run directly from source, via the release `evalspec-2.0.0.pyz` zipapp, or install in editable mode:
+Run directly from source, via the release `evalspec-2.1.0.pyz` zipapp, or install in editable mode:
 
 ```bash
 pip install -e .
@@ -58,10 +57,12 @@ python -m evalspec run examples/re_triage_suite.json --provider gemini --model g
 python -m evalspec run examples/re_triage_suite.json --provider ollama --model qwen2.5:14b --trials 3 --out candidate.json
 ```
 
-### Diff two runs & generate a side-by-side HTML diff report
+### Diff two runs or compare a model matrix
 
 ```bash
-python -m evalspec diff baseline.json candidate.json --fail-on-regression --html diff.html --markdown --github-summary
+python -m evalspec diff baseline.json candidate.json --fail-on-regression --min-confidence 0.95 --html diff.html --markdown --github-summary
+python -m evalspec matrix examples/re_triage_suite.json --target mock:gpt-4.1-mini --target mock:gpt-4.1-nano --html matrix.html
+python -m evalspec init --ci
 ```
 
 ## Testing
@@ -72,4 +73,4 @@ python -m unittest discover -s tests -v
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT (see [LICENSE](LICENSE)).

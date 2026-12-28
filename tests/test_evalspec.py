@@ -13,13 +13,18 @@ from evalspec import (
     MockProvider,
     OllamaProvider,
     OpenAICompatProvider,
+    OpenAIResponsesProvider,
     Provider,
     ResponseCache,
     diff_runs,
     estimate_cost_usd,
+    format_junit_xml,
+    format_sarif,
     load_suite,
     render_diff_html,
+    render_matrix_html,
     render_run_html,
+    run_matrix,
     run_suite,
     validate_suite,
 )
@@ -480,6 +485,261 @@ class EvalSpecTests(unittest.TestCase):
                     os.environ.pop("GITHUB_STEP_SUMMARY", None)
                 else:
                     os.environ["GITHUB_STEP_SUMMARY"] = prev_gh
+
+    def test_v21_security_html_multiturn_providers_schema_matrix_and_ci_exports(self) -> None:
+        # 1. HTML XSS + placeholder injection + safe JSON escaping
+        xss_suite = EvalSuite(
+            name='</title><script>alert(1)</script>__MODE____PAYLOAD_JSON__',
+            cases=[
+                EvalCase(
+                    id="c1",
+                    prompt="p",
+                    assertions=[{"type": "contains", "value": "ok"}],
+                    mock_response={"content": "<!-- ok </script> -->"},
+                )
+            ],
+        )
+        xss_res = run_suite(xss_suite, MockProvider())
+        html_doc = render_run_html(xss_res)
+        self.assertNotIn("</title><script>", html_doc)
+        self.assertNotIn("<!-- ok", html_doc)
+        self.assertIn("&lt;/title&gt;&lt;script&gt;", html_doc)
+        self.assertIn('id="results-body"', html_doc)
+
+        # 2. Recursive Draft 2020-12 JSON schema + prose JSON extraction
+        prose_resp = ProviderResponse(
+            content='Here is my analysis:\n{"status": "ok", "items": [{"code": "A12"}], "extra": 1}\nDone.'
+        )
+        self.assertTrue(grade_assertion({"type": "json_valid"}, prose_resp).passed)
+        self.assertFalse(
+            grade_assertion(
+                {
+                    "type": "json_schema",
+                    "required": ["status", "items"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "status": {"type": "string", "enum": ["ok"]},
+                        "items": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "required": ["code"],
+                                "properties": {"code": {"type": "string", "pattern": "^[A-Z][0-9]+$"}},
+                            },
+                        },
+                    },
+                },
+                prose_resp,
+            ).passed
+        )
+        # Length check on non-string/non-list fails properly
+        self.assertFalse(
+            grade_assertion(
+                {"type": "json_schema", "properties": {"extra": {"minLength": 2}}},
+                prose_resp,
+            ).passed
+        )
+
+        # 3. Judge spend accounting + caching
+        judge = MockProvider(
+            model="gpt-4.1-mini",
+            fixtures={"judge:j1": {"content": '{"pass": true, "score": 0.9, "reason": "good"}', "prompt_tokens": 100, "completion_tokens": 50}},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_db = tmp_dir / "c.db"
+            j_suite = EvalSuite(
+                name="judge-spend",
+                cases=[
+                    EvalCase(
+                        id="j1",
+                        prompt="hi",
+                        assertions=[{"type": "llm_judge", "rubric": "be nice", "min_score": 0.8}],
+                        mock_response={"content": "hello", "prompt_tokens": 10, "completion_tokens": 10},
+                    )
+                ],
+            )
+            with ResponseCache(cache_db) as cache:
+                jr = run_suite(j_suite, MockProvider(model="gpt-4.1-mini"), cache=cache, judge_provider=judge)
+                self.assertEqual(jr.passed_cases, 1)
+                self.assertGreater(jr.judge_cost_usd, 0.0)
+                self.assertGreater(jr.total_cost_usd, jr.judge_cost_usd)
+
+            # 4. TOML suite + mock_tools: null + init + matrix + junit/sarif + nested out dirs
+            toml_suite = tmp_dir / "suite.toml"
+            toml_suite.write_text(
+                'name = "toml-test"\n\n[[cases]]\nid = "t1"\nprompt = "say hi"\n\n[cases.mock_response]\ncontent = "hi"\n\n[[cases.assertions]]\ntype = "exact"\nvalue = "hi"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_suite(toml_suite), [])
+            loaded_toml = load_suite(toml_suite)
+            self.assertEqual(loaded_toml.name, "toml-test")
+
+            null_tools_suite = tmp_dir / "null_tools.json"
+            null_tools_suite.write_text(
+                json.dumps({
+                    "name": "nt",
+                    "cases": [{
+                        "id": "n1",
+                        "prompt": "hi",
+                        "mock_tools": None,
+                        "mock_response": {"content": "hi"},
+                        "assertions": [{"type": "exact", "value": "hi"}],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_suite(null_tools_suite), [])
+            self.assertEqual(load_suite(null_tools_suite).cases[0].mock_tools, {})
+
+            # Diff double-count fix
+            d_rep = diff_runs(
+                {"suite": "s", "cases": [{"id": "f", "passed": False, "pass_rate": 0.75}]},
+                {"suite": "s", "cases": [{"id": "f", "passed": False, "pass_rate": 0.25}]},
+            )
+            self.assertEqual(d_rep.partial_regressions, ["f"])
+            self.assertEqual(d_rep.unchanged_fail, 0)
+
+            # Matrix + JUnit + SARIF + init
+            mat = run_matrix(loaded_toml, [("mock:v1", MockProvider(model="gpt-4.1-mini"), None), ("mock:v2", MockProvider(model="gpt-4.1-nano"), None)])
+            self.assertEqual(len(mat.entries), 2)
+            self.assertIn("Pareto", render_matrix_html(mat))
+            self.assertIn("<testsuite", format_junit_xml(jr))
+            self.assertIn('"version": "2.1.0"', format_sarif(jr))
+
+            rc_init = main(["init", "--out", str(tmp_dir / "nested" / "starter.json")])
+            self.assertEqual(rc_init, 0)
+            self.assertTrue((tmp_dir / "nested" / "starter.json").exists())
+
+            rc_mat = main([
+                "matrix",
+                str(toml_suite),
+                "--target", "mock:gpt-4.1-mini",
+                "--target", "mock:gpt-4.1-nano",
+                "--html", str(tmp_dir / "deep" / "matrix.html"),
+            ])
+            self.assertEqual(rc_mat, 0)
+            self.assertTrue((tmp_dir / "deep" / "matrix.html").exists())
+
+        # 5. Live HTTP multi-turn tests for Ollama, Gemini (merged parallel tool calls + thought filtering), OpenAI Responses, Anthropic 529 retry
+        seen_ollama_bodies: list[dict[str, Any]] = []
+        seen_gemini_bodies: list[dict[str, Any]] = []
+        anth_hits = {"n": 0}
+
+        def ollama_mt(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            seen_ollama_bodies.append(body)
+            if len(seen_ollama_bodies) == 1:
+                return 200, {
+                    "model": "qwen2.5",
+                    "message": {"content": "", "tool_calls": [{"function": {"name": "lookup", "arguments": {"q": "abc"}}}]},
+                    "prompt_eval_count": 10,
+                    "eval_count": 5,
+                }
+            return 200, {"model": "qwen2.5", "message": {"content": "done"}, "prompt_eval_count": 15, "eval_count": 5}
+
+        def gemini_mt(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            seen_gemini_bodies.append(body)
+            if len(seen_gemini_bodies) == 1:
+                return 200, {
+                    "modelVersion": "gemini-2.5-flash",
+                    "candidates": [{
+                        "content": {
+                            "parts": [
+                                {"text": "secret reasoning", "thought": True},
+                                {"functionCall": {"name": "t1", "args": {"x": 1}}, "thoughtSignature": "sigA"},
+                                {"functionCall": {"name": "t2", "args": {"x": 2}}, "thoughtSignature": "sigB"},
+                            ]
+                        }
+                    }],
+                    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 10, "thoughtsTokenCount": 25, "cachedContentTokenCount": 10},
+                }
+            return 200, {
+                "modelVersion": "gemini-2.5-flash",
+                "candidates": [{"content": {"parts": [{"text": "internal thought", "thought": True}, {"text": '{"ok": true}'}]}}],
+                "usageMetadata": {"promptTokenCount": 60, "candidatesTokenCount": 8, "thoughtsTokenCount": 12},
+            }
+
+        def anth_529(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            anth_hits["n"] += 1
+            if anth_hits["n"] == 1:
+                return 529, {"error": "overloaded"}
+            return 200, {"model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "recovered"}], "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+        def openai_resp_route(body: dict[str, Any], headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            return 200, {
+                "model": "gpt-5-mini",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "responses ok"}]}],
+                "usage": {"input_tokens": 50, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 10}, "output_tokens_details": {"reasoning_tokens": 8}},
+            }
+
+        _StubHandler.calls = []
+        _StubHandler.routes = {
+            "/api/chat": ollama_mt,
+            "/v1beta/models/gemini-2.5-flash:generateContent": gemini_mt,
+            "/v1/messages": anth_529,
+            "/v1/responses": openai_resp_route,
+        }
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            mt_suite = EvalSuite(
+                name="mt",
+                cases=[
+                    EvalCase(
+                        id="ol1",
+                        prompt="run",
+                        max_turns=2,
+                        mock_tools={"lookup": {"res": 1}, "t1": {"a": 1}, "t2": {"b": 2}},
+                        assertions=[{"type": "contains", "value": "done"}],
+                    )
+                ],
+            )
+            ol_res = run_suite(mt_suite, OllamaProvider(model="qwen2.5", base_url=f"http://127.0.0.1:{port}"), workers=1)
+            self.assertEqual(ol_res.passed_cases, 1)
+            self.assertEqual(len(seen_ollama_bodies), 2)
+            # Verify turn 2 included assistant tool_calls AND tool_name on tool message
+            turn2_msgs = seen_ollama_bodies[1]["messages"]
+            self.assertTrue(any(m.get("role") == "assistant" and m.get("tool_calls") for m in turn2_msgs))
+            self.assertTrue(any(m.get("role") == "tool" and m.get("tool_name") == "lookup" for m in turn2_msgs))
+
+            gm_suite = EvalSuite(
+                name="gm",
+                cases=[
+                    EvalCase(
+                        id="gm1",
+                        prompt="run",
+                        max_turns=2,
+                        mock_tools={"t1": {"a": 1}, "t2": {"b": 2}},
+                        assertions=[{"type": "json_valid"}],
+                    )
+                ],
+            )
+            gm_res = run_suite(gm_suite, GeminiProvider(model="gemini-2.5-flash", base_url=f"http://127.0.0.1:{port}", api_key_env=""), workers=1)
+            self.assertEqual(gm_res.passed_cases, 1)
+            self.assertEqual(gm_res.cases[0].trials[0].output, '{"ok": true}')
+            self.assertEqual(gm_res.cases[0].trials[0].reasoning_tokens, 37)
+            self.assertEqual(len(gm_res.cases[0].trials[0].trace), 2)
+            # Verify parallel functionResponses were merged into a single user turn and thoughtSignature was forwarded
+            gm_t2 = seen_gemini_bodies[1]["contents"]
+            self.assertEqual(gm_t2[-1]["role"], "user")
+            self.assertEqual(len(gm_t2[-1]["parts"]), 2)
+            self.assertEqual(gm_t2[-2]["parts"][0].get("thoughtSignature"), "sigA")
+
+            an_p = AnthropicProvider(model="claude-sonnet-4-6", base_url=f"http://127.0.0.1:{port}", api_key_env="", retry_base_s=0.01)
+            self.assertEqual(an_p.complete(EvalCase(id="a", prompt="hi", assertions=[]), None).content, "recovered")
+            self.assertEqual(anth_hits["n"], 2)
+
+            oar = OpenAIResponsesProvider(model="gpt-5-mini", base_url=f"http://127.0.0.1:{port}/v1", api_key_env="")
+            r_oar = oar.complete(EvalCase(id="r", prompt="hi", assertions=[]), None)
+            self.assertEqual(r_oar.content, "responses ok")
+            self.assertEqual(r_oar.reasoning_tokens, 8)
+            self.assertGreater(r_oar.cost_usd, 0.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

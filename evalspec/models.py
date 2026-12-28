@@ -6,6 +6,8 @@ from typing import Any
 class ToolCall:
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    id: str = ""
+    thought_signature: str = ""
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,9 @@ class ProviderResponse:
     cost_usd: float = 0.0
     turns: int = 1
     cached: bool = False
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    trace: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,7 @@ class EvalCase:
     mock_response: dict[str, Any] | None = None
     mock_tools: dict[str, Any] = field(default_factory=dict)
     max_turns: int = 1
+    response_format: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,8 @@ class AssertionResult:
     passed: bool
     detail: str
     score: float | None = None
+    judge_tokens: int = 0
+    judge_cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,11 @@ class TrialResult:
     turns: int = 1
     cached: bool = False
     error: str | None = None
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    judge_tokens: int = 0
+    judge_cost_usd: float = 0.0
+    trace: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -82,6 +95,8 @@ class CaseResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    judge_tokens: int = 0
+    judge_cost_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -104,6 +119,8 @@ class SuiteResult:
     total_cost_usd: float = 0.0
     cached_trials: int = 0
     error_trials: int = 0
+    judge_tokens: int = 0
+    judge_cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +140,8 @@ class SuiteResult:
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "total_cost_usd": round(self.total_cost_usd, 6),
+            "judge_tokens": self.judge_tokens,
+            "judge_cost_usd": round(self.judge_cost_usd, 6),
             "cached_trials": self.cached_trials,
             "error_trials": self.error_trials,
             "cases": [
@@ -136,6 +155,8 @@ class SuiteResult:
                     "completion_tokens": c.completion_tokens,
                     "total_tokens": c.total_tokens,
                     "total_cost_usd": round(c.total_cost_usd, 6),
+                    "judge_tokens": c.judge_tokens,
+                    "judge_cost_usd": round(c.judge_cost_usd, 6),
                     "tags": c.tags,
                     "trials": [
                         {
@@ -144,17 +165,26 @@ class SuiteResult:
                             "latency_ms": round(t.latency_ms, 2),
                             "prompt_tokens": t.prompt_tokens,
                             "completion_tokens": t.completion_tokens,
+                            "cached_tokens": t.cached_tokens,
+                            "reasoning_tokens": t.reasoning_tokens,
                             "total_tokens": t.total_tokens,
                             "cost_usd": round(t.cost_usd, 6),
+                            "judge_tokens": t.judge_tokens,
+                            "judge_cost_usd": round(t.judge_cost_usd, 6),
                             "turns": t.turns,
                             "cached": t.cached,
                             "error": t.error,
                             "output": t.output,
                             "output_preview": t.output_preview,
                             "tool_calls": [
-                                {"name": tc.name, "arguments": tc.arguments}
+                                {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                    **({"id": tc.id} if tc.id else {}),
+                                }
                                 for tc in t.tool_calls
                             ],
+                            "trace": t.trace,
                             "assertions": [
                                 {
                                     "grader": a.grader,
@@ -169,5 +199,28 @@ class SuiteResult:
                     ],
                 }
                 for c in self.cases
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class MatrixEntry:
+    label: str
+    result: SuiteResult
+
+
+@dataclass(frozen=True)
+class MatrixResult:
+    suite: str
+    trials_per_case: int
+    entries: list[MatrixEntry]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "suite": self.suite,
+            "trials_per_case": self.trials_per_case,
+            "entries": [
+                {"label": e.label, "result": e.result.to_dict()}
+                for e in self.entries
             ],
         }

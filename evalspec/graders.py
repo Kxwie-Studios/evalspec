@@ -2,6 +2,7 @@ import json
 import re
 from typing import Any
 
+from .cache import ResponseCache, make_cache_key
 from .models import AssertionResult, EvalCase, ProviderResponse
 
 KNOWN_GRADERS = {
@@ -24,16 +25,25 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORE
 
 def extract_json(text: str) -> tuple[bool, Any]:
     raw = text.strip()
+    if not raw:
+        return False, None
     try:
         return True, json.loads(raw)
     except json.JSONDecodeError:
         pass
-    match = _JSON_FENCE_RE.search(raw)
-    if match:
+    for match in _JSON_FENCE_RE.finditer(raw):
         try:
             return True, json.loads(match.group(1))
         except json.JSONDecodeError:
-            return False, None
+            continue
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(raw, idx)
+                return True, obj
+            except json.JSONDecodeError:
+                continue
     return False, None
 
 
@@ -67,7 +77,9 @@ def _resolve_path(obj: Any, path: str) -> tuple[bool, Any]:
     return True, current
 
 
-def _matches_type(value: Any, expected: str) -> bool:
+def _matches_type(value: Any, expected: Any) -> bool:
+    if isinstance(expected, list):
+        return any(_matches_type(value, t) for t in expected)
     if expected == "string":
         return isinstance(value, str)
     if expected == "boolean":
@@ -85,11 +97,105 @@ def _matches_type(value: Any, expected: str) -> bool:
     return False
 
 
+def _validate_schema_node(val: Any, schema: dict[str, Any], path: str = "$") -> str | None:
+    if "type" in schema and not _matches_type(val, schema["type"]):
+        return f"{path}: expected type {schema['type']}"
+    if "const" in schema and not _strict_equals(val, schema["const"]):
+        return f"{path}: expected const {schema['const']!r}, got {val!r}"
+    if "enum" in schema and not any(_strict_equals(val, cand) for cand in schema["enum"]):
+        return f"{path}: value {val!r} not in {schema['enum']!r}"
+
+    min_num = schema.get("minimum", schema.get("min"))
+    if min_num is not None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return f"{path}: expected numeric value for minimum"
+        if val < min_num:
+            return f"{path}: value {val} < minimum {min_num}"
+
+    max_num = schema.get("maximum", schema.get("max"))
+    if max_num is not None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return f"{path}: expected numeric value for maximum"
+        if val > max_num:
+            return f"{path}: value {val} > maximum {max_num}"
+
+    min_len = schema.get("minLength", schema.get("min_length"))
+    if min_len is not None:
+        if not isinstance(val, (str, list)):
+            return f"{path}: expected string or array for minLength"
+        if len(val) < int(min_len):
+            return f"{path}: length {len(val)} < {min_len}"
+
+    max_len = schema.get("maxLength", schema.get("max_length"))
+    if max_len is not None:
+        if not isinstance(val, (str, list)):
+            return f"{path}: expected string or array for maxLength"
+        if len(val) > int(max_len):
+            return f"{path}: length {len(val)} > {max_len}"
+
+    if "pattern" in schema:
+        if not isinstance(val, str):
+            return f"{path}: expected string for pattern"
+        try:
+            if re.search(str(schema["pattern"]), val) is None:
+                return f"{path}: string did not match pattern /{schema['pattern']}/"
+        except re.error as err:
+            return f"{path}: invalid schema pattern: {err}"
+
+    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+        if not any(_validate_schema_node(val, sub, path) is None for sub in schema["anyOf"] if isinstance(sub, dict)):
+            return f"{path}: did not match anyOf branches"
+
+    if "oneOf" in schema and isinstance(schema["oneOf"], list):
+        hits = sum(1 for sub in schema["oneOf"] if isinstance(sub, dict) and _validate_schema_node(val, sub, path) is None)
+        if hits != 1:
+            return f"{path}: expected exactly 1 oneOf match, got {hits}"
+
+    if isinstance(val, dict):
+        required = schema.get("required", [])
+        missing = [k for k in required if k not in val]
+        if missing:
+            return f"{path}: missing required keys: {', '.join(missing)}"
+        props = schema.get("properties", {})
+        if isinstance(props, dict):
+            for key, sub_schema in props.items():
+                if key in val and isinstance(sub_schema, dict):
+                    err = _validate_schema_node(val[key], sub_schema, f"{path}.{key}")
+                    if err:
+                        return err
+        add_props = schema.get("additionalProperties", True)
+        if add_props is False:
+            extra = [k for k in val if k not in props]
+            if extra:
+                return f"{path}: unexpected additionalProperties: {', '.join(extra)}"
+        elif isinstance(add_props, dict):
+            for key, extra_val in val.items():
+                if key not in props:
+                    err = _validate_schema_node(extra_val, add_props, f"{path}.{key}")
+                    if err:
+                        return err
+
+    if isinstance(val, list):
+        if "minItems" in schema and len(val) < int(schema["minItems"]):
+            return f"{path}: array length {len(val)} < minItems {schema['minItems']}"
+        if "maxItems" in schema and len(val) > int(schema["maxItems"]):
+            return f"{path}: array length {len(val)} > maxItems {schema['maxItems']}"
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for idx, item in enumerate(val):
+                err = _validate_schema_node(item, items_schema, f"{path}[{idx}]")
+                if err:
+                    return err
+
+    return None
+
+
 def _grade_llm_judge(
     spec: dict[str, Any],
     response: ProviderResponse,
     judge_provider: Any,
     case: EvalCase | None,
+    cache: ResponseCache | None = None,
 ) -> AssertionResult:
     rubric = str(spec.get("rubric", "")).strip()
     if not rubric:
@@ -100,33 +206,63 @@ def _grade_llm_judge(
     prompt_text = case.prompt if case is not None else ""
     judge_prompt = (
         "Grade the candidate assistant response strictly against the rubric.\n"
-        "Return JSON only: {\"pass\": true|false, \"score\": 0.0-1.0, \"reason\": \"short explanation\"}.\n\n"
+        'Return JSON only: {"pass": true|false, "score": 0.0-1.0, "reason": "short explanation"}.\n\n'
         f"User prompt:\n{prompt_text}\n\n"
         f"Rubric:\n{rubric}\n\n"
         f"Candidate output:\n{response.content}"
     )
+    judge_sys = "You are a strict evaluation judge. Respond with valid JSON only."
     judge_case = EvalCase(
         id=f"judge:{case.id if case else 'inline'}",
         prompt=judge_prompt,
         assertions=[],
         mock_response=spec.get("mock_judge_response"),
     )
-    try:
-        jresp = judge_provider.complete(
-            judge_case,
-            "You are a strict evaluation judge. Respond with valid JSON only.",
+    cache_key: str | None = None
+    jresp: ProviderResponse | None = None
+    if cache is not None:
+        cache_key = make_cache_key(
+            provider=f"judge:{judge_provider.name}",
+            model=judge_provider.model,
+            temperature=getattr(judge_provider, "temperature", None),
+            system_prompt=judge_sys,
+            messages=[{"role": "user", "content": judge_prompt}],
+            tools=[],
+            trial=1,
+            base_url=getattr(judge_provider, "base_url", ""),
         )
-    except Exception as err:
-        return AssertionResult("llm_judge", False, f"judge provider failed: {err}")
+        jresp = cache.get(cache_key)
 
+    if jresp is None:
+        try:
+            jresp = judge_provider.complete(judge_case, judge_sys)
+        except Exception as err:
+            return AssertionResult("llm_judge", False, f"judge provider failed: {err}")
+        if cache is not None and cache_key is not None:
+            cache.put(cache_key, f"judge:{judge_provider.name}", jresp)
+
+    j_tokens = jresp.prompt_tokens + jresp.completion_tokens
+    j_cost = jresp.cost_usd
     ok_json, parsed = extract_json(jresp.content)
     if not ok_json or not isinstance(parsed, dict):
-        return AssertionResult("llm_judge", False, "judge output is not valid JSON object")
+        return AssertionResult(
+            "llm_judge",
+            False,
+            "judge output is not valid JSON object",
+            judge_tokens=j_tokens,
+            judge_cost_usd=j_cost,
+        )
     raw_score = parsed.get("score")
     if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
         raw_pass = parsed.get("pass")
         if not isinstance(raw_pass, bool):
-            return AssertionResult("llm_judge", False, "judge JSON missing numeric 'score' or boolean 'pass'")
+            return AssertionResult(
+                "llm_judge",
+                False,
+                "judge JSON missing numeric 'score' or boolean 'pass'",
+                judge_tokens=j_tokens,
+                judge_cost_usd=j_cost,
+            )
         score = 1.0 if raw_pass else 0.0
     else:
         score = max(0.0, min(1.0, float(raw_score)))
@@ -138,6 +274,8 @@ def _grade_llm_judge(
         passed,
         f"score={score:.2f} (min {min_score:.2f}): {reason}",
         score=score,
+        judge_tokens=j_tokens,
+        judge_cost_usd=j_cost,
     )
 
 
@@ -146,6 +284,7 @@ def grade_assertion(
     response: ProviderResponse,
     judge_provider: Any = None,
     case: EvalCase | None = None,
+    cache: ResponseCache | None = None,
 ) -> AssertionResult:
     grader = str(spec.get("type", "")).strip()
     text = response.content
@@ -189,35 +328,16 @@ def grade_assertion(
 
     if grader == "json_schema":
         ok, parsed = extract_json(text)
-        if not ok or not isinstance(parsed, dict):
-            return AssertionResult(grader, False, "output is not a JSON object")
-        required = spec.get("required", [])
-        missing = [k for k in required if k not in parsed]
-        if missing:
-            return AssertionResult(grader, False, f"missing required keys: {', '.join(missing)}")
-        props = spec.get("properties", {})
-        for key, rules in props.items():
-            if key not in parsed or not isinstance(rules, dict):
-                continue
-            val = parsed[key]
-            if "type" in rules and not _matches_type(val, rules["type"]):
-                return AssertionResult(grader, False, f"key '{key}' failed type {rules['type']}")
-            if "enum" in rules and not any(_strict_equals(val, cand) for cand in rules["enum"]):
-                return AssertionResult(grader, False, f"key '{key}' value {val!r} not in {rules['enum']!r}")
-            if "min" in rules:
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    return AssertionResult(grader, False, f"key '{key}' expected numeric value for min")
-                if val < rules["min"]:
-                    return AssertionResult(grader, False, f"key '{key}' value {val} < min {rules['min']}")
-            if "max" in rules:
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    return AssertionResult(grader, False, f"key '{key}' expected numeric value for max")
-                if val > rules["max"]:
-                    return AssertionResult(grader, False, f"key '{key}' value {val} > max {rules['max']}")
-            if "min_length" in rules and isinstance(val, (str, list)) and len(val) < int(rules["min_length"]):
-                return AssertionResult(grader, False, f"key '{key}' length {len(val)} < {rules['min_length']}")
-            if "max_length" in rules and isinstance(val, (str, list)) and len(val) > int(rules["max_length"]):
-                return AssertionResult(grader, False, f"key '{key}' length {len(val)} > {rules['max_length']}")
+        if not ok:
+            return AssertionResult(grader, False, "output is not valid JSON")
+        root_schema = spec.get("schema") if isinstance(spec.get("schema"), dict) else {
+            k: v for k, v in spec.items() if k != "type"
+        }
+        if "type" not in root_schema and ("required" in root_schema or "properties" in root_schema or "additionalProperties" in root_schema):
+            root_schema = {"type": "object", **root_schema}
+        err = _validate_schema_node(parsed, root_schema, "$")
+        if err:
+            return AssertionResult(grader, False, err)
         return AssertionResult(grader, True, "schema satisfied")
 
     if grader == "json_path":
@@ -325,6 +445,6 @@ def grade_assertion(
         )
 
     if grader == "llm_judge":
-        return _grade_llm_judge(spec, response, judge_provider, case)
+        return _grade_llm_judge(spec, response, judge_provider, case, cache=cache)
 
     return AssertionResult(grader or "unknown", False, f"unsupported grader type: {grader!r}")

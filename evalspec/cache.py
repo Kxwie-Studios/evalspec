@@ -17,14 +17,31 @@ def make_cache_key(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     trial: int,
+    *,
+    max_turns: int = 1,
+    mock_tools: dict[str, Any] | None = None,
+    max_tokens: int | None = None,
+    base_url: str = "",
+    response_format: dict[str, Any] | None = None,
+    mock_signature: Any = None,
 ) -> str:
+    safe_mock_tools = {
+        k: (f"<callable:{getattr(v, '__name__', 'fn')}>" if callable(v) else v)
+        for k, v in (mock_tools or {}).items()
+    }
     payload = {
         "provider": provider,
         "model": model,
+        "base_url": base_url,
         "temperature": temperature,
+        "max_tokens": max_tokens,
         "system": system_prompt,
         "messages": messages,
         "tools": tools,
+        "max_turns": max_turns,
+        "mock_tools": safe_mock_tools,
+        "response_format": response_format,
+        "mock_signature": mock_signature,
         "trial": trial,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -36,8 +53,9 @@ class ResponseCache:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.path), timeout=10.0, check_same_thread=False)
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(
                 """
@@ -61,7 +79,11 @@ class ResponseCache:
             return None
         data = json.loads(row[0])
         calls = [
-            ToolCall(name=str(tc["name"]), arguments=dict(tc.get("arguments", {})))
+            ToolCall(
+                name=str(tc["name"]),
+                arguments=dict(tc.get("arguments", {})),
+                id=str(tc.get("id", "")),
+            )
             for tc in data.get("tool_calls", [])
         ]
         return ProviderResponse(
@@ -74,6 +96,9 @@ class ResponseCache:
             cost_usd=float(data.get("cost_usd", 0.0)),
             turns=int(data.get("turns", 1)),
             cached=True,
+            cached_tokens=int(data.get("cached_tokens", 0)),
+            reasoning_tokens=int(data.get("reasoning_tokens", 0)),
+            trace=list(data.get("trace", [])),
         )
 
     def put(self, key: str, provider: str, response: ProviderResponse) -> None:
@@ -81,14 +106,22 @@ class ResponseCache:
             {
                 "content": response.content,
                 "tool_calls": [
-                    {"name": tc.name, "arguments": tc.arguments} for tc in response.tool_calls
+                    {
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        **({"id": tc.id} if tc.id else {}),
+                    }
+                    for tc in response.tool_calls
                 ],
                 "latency_ms": response.latency_ms,
                 "prompt_tokens": response.prompt_tokens,
                 "completion_tokens": response.completion_tokens,
+                "cached_tokens": response.cached_tokens,
+                "reasoning_tokens": response.reasoning_tokens,
                 "model": response.model,
                 "cost_usd": response.cost_usd,
                 "turns": response.turns,
+                "trace": response.trace,
             },
             separators=(",", ":"),
         )
