@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.2.0
+
+### Added
+- **Deterministic Cassette Record & Replay (`evalspec/cassette.py`, `--record`, `--provider replay --cassette`)**: records normalized provider exchanges into sorted, git-diffable JSON cassettes (never storing credentials/headers) for offline deterministic CI replay with `--non-strict` and `--update-cassette` controls.
+- **Paired Bootstrap CI, p95 Latency Delta & Grader Attribution (`evalspec/diff.py`, `diff --out`)**: adds deterministic paired bootstrap 95% confidence intervals and p-values over trial deltas (preventing McNemar small-suite bypasses when `n < 6`), tracks `p95_latency_delta_ms`, attributes regressions to newly failing graders (`grader_regressions`), and writes structured diff JSON via `--out`.
+- **Expanded Agent & Composite Graders (`evalspec/graders.py`)**: adds `tool_calls` `arg_schemas`, `min_calls`, `max_calls`, and `strict_order`; `max_turns`; `any_of` and `all_of` composite assertions; timeout-bounded `command` verifier; and stateful/arg-matched `mock_tools` rules (`when`/`default` and `sequence`) directly in JSON/TOML suites.
+- **Prompt Matrix Variants, Rate Limiter, Checkpointing & Watch Mode**: exposes `--system-file [label=]path` prompt variants plus `--judge-provider`, `--temperature`, `--max-tokens`, `--base-url`, and `--max-rpm` in `evalspec matrix`, adds thread-safe token-bucket `--max-rpm`, JSONL `--checkpoint` resume, `--watch` re-run mode, and TTY-aware live stderr progress output.
+- **Workbench HTML Report Overhaul (`evalspec/html_report.py`)**: replaces card grids with a flat desktop workbench shell featuring a hairline metric strip, master-detail Run view with per-trial heatmap squares and multi-turn latency/token waterfall, inline line-diff + tool-call diff in Diff view, and non-overlapping Pareto chart + clickable `(case, target)` heatmap cells in Matrix view.
+
+### Fixed
+- Fixed Anthropic cached-token cost accounting (`cached_included_in_prompt=False`, `0.10x` cache read, `1.25x` `cache_creation_input_tokens`) and OpenAI `0.50x` cached-read pricing in `evalspec/pricing.py` and `evalspec/providers.py`.
+- Included `reasoning_tokens` (such as Gemini `thoughtsTokenCount`) in `TrialResult.total_tokens`, `SuiteResult.total_tokens`, and the `max_tokens` grader.
+
+## v2.1.0
+
+### Added
+- Added `openai-responses` (`/v1/responses`), `evalspec matrix`, `evalspec init --ci`, TOML suite support, recursive Draft 2020-12 `json_schema`, JUnit XML and SARIF 2.1.0 exports, Anthropic HTTP 529 retry, Gemini `thought` filtering and `thoughtSignature` forwarding, and multi-turn traces.
+
 ## v2.0.0
 
 ### Added

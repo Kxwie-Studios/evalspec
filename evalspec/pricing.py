@@ -1,8 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any
 
-# (input_per_1m_usd, output_per_1m_usd)
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-5-nano": (0.05, 0.40),
     "gpt-5-mini": (0.25, 2.00),
@@ -76,13 +74,29 @@ def estimate_cost_usd(
     custom_rates: dict[str, tuple[float, float]] | None = None,
     cached_tokens: int = 0,
     reasoning_tokens: int = 0,
+    *,
+    cached_included_in_prompt: bool = True,
+    cache_read_multiplier: float = 0.25,
+    cache_creation_tokens: int = 0,
+    cache_write_multiplier: float = 1.25,
 ) -> float:
     rates = lookup_rates(model, custom_rates=custom_rates)
     if rates is None:
         return 0.0
     in_rate, out_rate = rates
-    cached = min(max(0, cached_tokens), max(0, prompt_tokens))
-    uncached_in = max(0, prompt_tokens) - cached
-    # Cached prompt tokens are billed at ~25% of standard input rate across major providers
+    pt = max(0, prompt_tokens)
+    cached_read = max(0, cached_tokens)
+    cached_write = max(0, cache_creation_tokens)
+    if cached_included_in_prompt:
+        cached_read = min(cached_read, pt)
+        uncached_in = pt - cached_read
+    else:
+        uncached_in = pt
     billable_out = max(0, completion_tokens) + max(0, reasoning_tokens)
-    return (uncached_in * in_rate + cached * (in_rate * 0.25) + billable_out * out_rate) / 1_000_000.0
+    total = (
+        uncached_in * in_rate
+        + cached_read * (in_rate * cache_read_multiplier)
+        + cached_write * (in_rate * cache_write_multiplier)
+        + billable_out * out_rate
+    )
+    return total / 1_000_000.0

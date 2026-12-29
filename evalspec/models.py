@@ -22,6 +22,7 @@ class ProviderResponse:
     turns: int = 1
     cached: bool = False
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
     reasoning_tokens: int = 0
     trace: list[dict[str, Any]] = field(default_factory=list)
 
@@ -76,6 +77,7 @@ class TrialResult:
     cached: bool = False
     error: str | None = None
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
     reasoning_tokens: int = 0
     judge_tokens: int = 0
     judge_cost_usd: float = 0.0
@@ -166,6 +168,7 @@ class SuiteResult:
                             "prompt_tokens": t.prompt_tokens,
                             "completion_tokens": t.completion_tokens,
                             "cached_tokens": t.cached_tokens,
+                            "cache_creation_tokens": t.cache_creation_tokens,
                             "reasoning_tokens": t.reasoning_tokens,
                             "total_tokens": t.total_tokens,
                             "cost_usd": round(t.cost_usd, 6),

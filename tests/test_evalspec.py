@@ -487,7 +487,6 @@ class EvalSpecTests(unittest.TestCase):
                     os.environ["GITHUB_STEP_SUMMARY"] = prev_gh
 
     def test_v21_security_html_multiturn_providers_schema_matrix_and_ci_exports(self) -> None:
-        # 1. HTML XSS + placeholder injection + safe JSON escaping
         xss_suite = EvalSuite(
             name='</title><script>alert(1)</script>__MODE____PAYLOAD_JSON__',
             cases=[
@@ -506,7 +505,6 @@ class EvalSpecTests(unittest.TestCase):
         self.assertIn("&lt;/title&gt;&lt;script&gt;", html_doc)
         self.assertIn('id="results-body"', html_doc)
 
-        # 2. Recursive Draft 2020-12 JSON schema + prose JSON extraction
         prose_resp = ProviderResponse(
             content='Here is my analysis:\n{"status": "ok", "items": [{"code": "A12"}], "extra": 1}\nDone.'
         )
@@ -533,7 +531,6 @@ class EvalSpecTests(unittest.TestCase):
                 prose_resp,
             ).passed
         )
-        # Length check on non-string/non-list fails properly
         self.assertFalse(
             grade_assertion(
                 {"type": "json_schema", "properties": {"extra": {"minLength": 2}}},
@@ -541,7 +538,6 @@ class EvalSpecTests(unittest.TestCase):
             ).passed
         )
 
-        # 3. Judge spend accounting + caching
         judge = MockProvider(
             model="gpt-4.1-mini",
             fixtures={"judge:j1": {"content": '{"pass": true, "score": 0.9, "reason": "good"}', "prompt_tokens": 100, "completion_tokens": 50}},
@@ -566,7 +562,6 @@ class EvalSpecTests(unittest.TestCase):
                 self.assertGreater(jr.judge_cost_usd, 0.0)
                 self.assertGreater(jr.total_cost_usd, jr.judge_cost_usd)
 
-            # 4. TOML suite + mock_tools: null + init + matrix + junit/sarif + nested out dirs
             toml_suite = tmp_dir / "suite.toml"
             toml_suite.write_text(
                 'name = "toml-test"\n\n[[cases]]\nid = "t1"\nprompt = "say hi"\n\n[cases.mock_response]\ncontent = "hi"\n\n[[cases.assertions]]\ntype = "exact"\nvalue = "hi"\n',
@@ -593,7 +588,6 @@ class EvalSpecTests(unittest.TestCase):
             self.assertEqual(validate_suite(null_tools_suite), [])
             self.assertEqual(load_suite(null_tools_suite).cases[0].mock_tools, {})
 
-            # Diff double-count fix
             d_rep = diff_runs(
                 {"suite": "s", "cases": [{"id": "f", "passed": False, "pass_rate": 0.75}]},
                 {"suite": "s", "cases": [{"id": "f", "passed": False, "pass_rate": 0.25}]},
@@ -601,7 +595,6 @@ class EvalSpecTests(unittest.TestCase):
             self.assertEqual(d_rep.partial_regressions, ["f"])
             self.assertEqual(d_rep.unchanged_fail, 0)
 
-            # Matrix + JUnit + SARIF + init
             mat = run_matrix(loaded_toml, [("mock:v1", MockProvider(model="gpt-4.1-mini"), None), ("mock:v2", MockProvider(model="gpt-4.1-nano"), None)])
             self.assertEqual(len(mat.entries), 2)
             self.assertIn("Pareto", render_matrix_html(mat))
@@ -622,7 +615,6 @@ class EvalSpecTests(unittest.TestCase):
             self.assertEqual(rc_mat, 0)
             self.assertTrue((tmp_dir / "deep" / "matrix.html").exists())
 
-        # 5. Live HTTP multi-turn tests for Ollama, Gemini (merged parallel tool calls + thought filtering), OpenAI Responses, Anthropic 529 retry
         seen_ollama_bodies: list[dict[str, Any]] = []
         seen_gemini_bodies: list[dict[str, Any]] = []
         anth_hits = {"n": 0}
@@ -700,7 +692,6 @@ class EvalSpecTests(unittest.TestCase):
             ol_res = run_suite(mt_suite, OllamaProvider(model="qwen2.5", base_url=f"http://127.0.0.1:{port}"), workers=1)
             self.assertEqual(ol_res.passed_cases, 1)
             self.assertEqual(len(seen_ollama_bodies), 2)
-            # Verify turn 2 included assistant tool_calls AND tool_name on tool message
             turn2_msgs = seen_ollama_bodies[1]["messages"]
             self.assertTrue(any(m.get("role") == "assistant" and m.get("tool_calls") for m in turn2_msgs))
             self.assertTrue(any(m.get("role") == "tool" and m.get("tool_name") == "lookup" for m in turn2_msgs))
@@ -722,7 +713,6 @@ class EvalSpecTests(unittest.TestCase):
             self.assertEqual(gm_res.cases[0].trials[0].output, '{"ok": true}')
             self.assertEqual(gm_res.cases[0].trials[0].reasoning_tokens, 37)
             self.assertEqual(len(gm_res.cases[0].trials[0].trace), 2)
-            # Verify parallel functionResponses were merged into a single user turn and thoughtSignature was forwarded
             gm_t2 = seen_gemini_bodies[1]["contents"]
             self.assertEqual(gm_t2[-1]["role"], "user")
             self.assertEqual(len(gm_t2[-1]["parts"]), 2)
@@ -740,6 +730,211 @@ class EvalSpecTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_v22_anthropic_cache_billing_reasoning_tokens_bootstrap_cassette_and_graders(self) -> None:
+        anth_cost = estimate_cost_usd(
+            "claude-sonnet-4-6",
+            1000,
+            500,
+            cached_tokens=100_000,
+            cached_included_in_prompt=False,
+            cache_read_multiplier=0.10,
+            cache_creation_tokens=10_000,
+            cache_write_multiplier=1.25,
+        )
+        expected_anth = (1000 * 3.0 + 100_000 * 0.3 + 10_000 * 3.75 + 500 * 15.0) / 1_000_000.0
+        self.assertAlmostEqual(anth_cost, expected_anth, places=8)
+
+        oa_cost = estimate_cost_usd(
+            "gpt-4o",
+            2000,
+            100,
+            cached_tokens=1000,
+            cached_included_in_prompt=True,
+            cache_read_multiplier=0.50,
+        )
+        expected_oa = (1000 * 2.5 + 1000 * 1.25 + 100 * 10.0) / 1_000_000.0
+        self.assertAlmostEqual(oa_cost, expected_oa, places=8)
+
+        r_reason = ProviderResponse(
+            content="final",
+            prompt_tokens=10,
+            completion_tokens=10,
+            reasoning_tokens=100,
+            turns=2,
+            tool_calls=[
+                ToolCall("lookup", {"id": 42, "mode": "fast"}),
+                ToolCall("summarize", {"style": "brief"}),
+            ],
+        )
+        self.assertFalse(grade_assertion({"type": "max_tokens", "limit": 50}, r_reason).passed)
+        self.assertTrue(grade_assertion({"type": "max_tokens", "limit": 120}, r_reason).passed)
+        self.assertTrue(grade_assertion({"type": "max_turns", "limit": 2}, r_reason).passed)
+        self.assertFalse(grade_assertion({"type": "max_turns", "limit": 1}, r_reason).passed)
+        self.assertTrue(
+            grade_assertion(
+                {
+                    "type": "tool_calls",
+                    "required": ["lookup", "summarize"],
+                    "strict_order": True,
+                    "min_calls": 2,
+                    "max_calls": 2,
+                    "arg_schemas": {
+                        "lookup": {
+                            "required": ["id"],
+                            "properties": {"id": {"type": "integer", "minimum": 1}},
+                        }
+                    },
+                },
+                r_reason,
+            ).passed
+        )
+        self.assertFalse(
+            grade_assertion(
+                {
+                    "type": "tool_calls",
+                    "required": ["lookup"],
+                    "strict_order": True,
+                },
+                r_reason,
+            ).passed
+        )
+        self.assertTrue(
+            grade_assertion(
+                {
+                    "type": "any_of",
+                    "assertions": [
+                        {"type": "exact", "value": "nope"},
+                        {"type": "exact", "value": "final"},
+                    ],
+                },
+                r_reason,
+            ).passed
+        )
+        self.assertTrue(
+            grade_assertion(
+                {
+                    "type": "all_of",
+                    "assertions": [
+                        {"type": "contains", "value": "fin"},
+                        {"type": "max_turns", "limit": 3},
+                    ],
+                },
+                r_reason,
+            ).passed
+        )
+        import sys as _sys
+        cmd_res = grade_assertion(
+            {
+                "type": "command",
+                "cmd": [_sys.executable, "-c", "import sys; s=sys.stdin.read(); print(s.upper()); sys.exit(0 if s=='final' else 1)"],
+                "stdout_contains": "FINAL",
+                "timeout_s": 5.0,
+            },
+            r_reason,
+        )
+        self.assertTrue(cmd_res.passed, cmd_res.detail)
+
+        stateful_suite = EvalSuite(
+            name="stateful-tools",
+            cases=[
+                EvalCase(
+                    id="st1",
+                    prompt="run tools",
+                    max_turns=3,
+                    mock_response={
+                        "turns": [
+                            {"content": "", "tool_calls": [{"name": "kv", "arguments": {"key": "alpha"}}], "reasoning_tokens": 20},
+                            {"content": "", "tool_calls": [{"name": "kv", "arguments": {"key": "beta"}}], "reasoning_tokens": 15},
+                            {"content": "done", "prompt_tokens": 5, "completion_tokens": 5, "reasoning_tokens": 5},
+                        ]
+                    },
+                    mock_tools={
+                        "kv": [
+                            {"when": {"key": "alpha"}, "response": {"val": 1}},
+                            {"when": {"key": "beta"}, "response": {"val": 2}},
+                            {"default": {"val": 0}},
+                        ]
+                    },
+                    assertions=[{"type": "exact", "value": "done"}, {"type": "max_turns", "limit": 3}],
+                )
+            ],
+        )
+        st_res = run_suite(stateful_suite, MockProvider(), workers=1)
+        self.assertEqual(st_res.passed_cases, 1)
+        self.assertEqual(st_res.cases[0].trials[0].reasoning_tokens, 40)
+        self.assertGreaterEqual(st_res.cases[0].trials[0].total_tokens, 40)
+        self.assertIn('"val": 1', st_res.cases[0].trials[0].trace[0]["tool_results"][0]["output"])
+        self.assertIn('"val": 2', st_res.cases[0].trials[0].trace[1]["tool_results"][0]["output"])
+
+        b_small = {
+            "suite": "small",
+            "model": "v1",
+            "pass_rate": 1.0,
+            "mean_trial_pass_rate": 1.0,
+            "p50_latency_ms": 10.0,
+            "p95_latency_ms": 15.0,
+            "cases": [
+                {"id": f"c{i}", "passed": True, "pass_rate": 1.0, "trials": [{"passed": True, "assertions": [{"grader": "json_schema", "passed": True}]} for _ in range(4)]}
+                for i in range(4)
+            ],
+        }
+        c_small = {
+            "suite": "small",
+            "model": "v2",
+            "pass_rate": 0.0,
+            "mean_trial_pass_rate": 0.0,
+            "p50_latency_ms": 20.0,
+            "p95_latency_ms": 35.0,
+            "cases": [
+                {"id": f"c{i}", "passed": False, "pass_rate": 0.0, "trials": [{"passed": False, "assertions": [{"grader": "json_schema", "passed": False}]} for _ in range(4)]}
+                for i in range(4)
+            ],
+        }
+        d_small = diff_runs(b_small, c_small)
+        self.assertEqual(d_small.p95_latency_delta_ms, 20.0)
+        self.assertLess(d_small.bootstrap_p_value, 0.05)
+        self.assertLess(d_small.bootstrap_ci_high, 0.0)
+        self.assertEqual(d_small.grader_regressions.get("json_schema"), 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            suite_p = Path(__file__).resolve().parent.parent / "examples" / "re_triage_suite.json"
+            cassette_p = tmp_dir / "rec.cassette.json"
+            ckpt_p = tmp_dir / "run.ckpt.jsonl"
+            diff_json_p = tmp_dir / "diff.json"
+            b_p = tmp_dir / "b.json"
+            c_p = tmp_dir / "c.json"
+            sys_a = tmp_dir / "concise.txt"
+            sys_b = tmp_dir / "strict.txt"
+            sys_a.write_text("Be concise.", encoding="utf-8")
+            sys_b.write_text("Be strict.", encoding="utf-8")
+            b_p.write_text(json.dumps(b_small), encoding="utf-8")
+            c_p.write_text(json.dumps(c_small), encoding="utf-8")
+
+            self.assertEqual(main(["run", str(suite_p), "--provider", "mock", "--record", str(cassette_p), "--checkpoint", str(ckpt_p), "--no-progress"]), 0)
+            self.assertTrue(cassette_p.exists())
+            self.assertTrue(ckpt_p.exists())
+            self.assertEqual(main(["run", str(suite_p), "--provider", "replay", "--cassette", str(cassette_p), "--no-progress"]), 0)
+            self.assertEqual(main(["run", str(suite_p), "--provider", "mock", "--checkpoint", str(ckpt_p), "--no-progress"]), 0)
+            self.assertEqual(main(["diff", str(b_p), str(c_p), "--out", str(diff_json_p), "--fail-on-regression", "--min-confidence", "0.95"]), 1)
+            self.assertTrue(diff_json_p.exists())
+            diff_obj = json.loads(diff_json_p.read_text(encoding="utf-8"))
+            self.assertEqual(diff_obj["p95_latency_delta_ms"], 20.0)
+            self.assertEqual(
+                main([
+                    "matrix",
+                    str(suite_p),
+                    "--target", "mock:gpt-4.1-mini",
+                    "--system-file", f"concise={sys_a}",
+                    "--system-file", f"strict={sys_b}",
+                    "--out", str(tmp_dir / "mat.json"),
+                ]),
+                0,
+            )
+            mat_obj = json.loads((tmp_dir / "mat.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(mat_obj["entries"]), 2)
+            self.assertIn("[concise]", mat_obj["entries"][0]["label"])
 
 
 if __name__ == "__main__":

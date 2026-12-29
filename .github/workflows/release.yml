@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m unittest discover -s tests -v
+      - name: Build zipapp
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          mkdir -p build_pkg dist
+          cp -r evalspec build_pkg/evalspec
+          python -m zipapp build_pkg -o "dist/evalspec-${VER}.pyz" -m "evalspec.cli:main" -p "/usr/bin/env python3"
+          python "dist/evalspec-${VER}.pyz" --version
+          (cd dist && sha256sum "evalspec-${VER}.pyz" > "evalspec-${VER}.pyz.sha256")
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "evalspec $TAG" --generate-notes
+          fi

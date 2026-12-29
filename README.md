@@ -9,7 +9,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square" alt="License: MIT" /></a>
   </p>
   <p>
-    Stdlib-only Python 3.11+ CLI, single-file <code>.pyz</code> zipapp, and library for running LLM and multi-turn agent evaluations in CI. Talks natively to OpenAI-compatible APIs, Anthropic, Gemini, Ollama, and offline mocks with SQLite caching, USD cost caps, regression diffing, and single-file HTML reports.
+    Stdlib-only Python 3.11+ CLI, single-file <code>.pyz</code> zipapp, and library for running LLM and multi-turn agent evaluations in CI. Talks natively to OpenAI, Anthropic, Gemini, Ollama, recorded cassettes, and offline mocks with accurate cached/reasoning token accounting, paired bootstrap regression diffing, and standalone workbench HTML reports.
   </p>
   <p>
     <a href="https://github.com/Kxwie-Studios/evalspec/releases/latest">Releases</a> ·
@@ -19,13 +19,13 @@
   </p>
 </div>
 
-## Features
+## What it does
 
-- **Zero external dependencies**: Pure Python 3.11+ standard library (`urllib`, `sqlite3`, `tomllib`, `csv`, `xml.etree`, `concurrent.futures`).
-- **6 Provider Adapters**: `openai` (Chat Completions), `openai-responses` (`/v1/responses` with reasoning tokens), `anthropic` (Messages API with HTTP 529 retry), `gemini` (`generateContent` with merged parallel tool calls, `thought` filtering, and `thoughtSignature`), `ollama` (multi-turn `/api/chat` with tool calls), and `mock` (offline deterministic CI replay), all with jittered exponential backoff and HTTP-date `Retry-After`.
-- **Recursive JSON Schema & Rubric Graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, recursive Draft 2020-12 `json_schema`, `json_path`, `tool_calls`, `max_latency_ms`, `max_tokens`, `max_cost_usd`, and cached/cost-tracked `llm_judge`.
-- **Multi-Turn Traces & Matrix Runs**: Record turn-by-turn agent tool loops (`max_turns` + `mock_tools`), compare models side-by-side with `evalspec matrix`, and scaffold suites + CI workflows with `evalspec init --ci`.
-- **Interactive HTML Dashboards & CI Exports**: Single-file dark/light HTML reports for `run` (turn-by-turn traces + live filter), `diff` (all-trial side-by-side comparison + McNemar p-value), and `matrix` (Pareto cost-vs-accuracy chart), plus `--junit`, `--sarif`, `--github-summary`, `.toml`/`.json` suites, and `--min-confidence` / `--fail-on-error` gates.
+- **Zero external dependencies**: Pure Python 3.11+ standard library (`urllib`, `sqlite3`, `tomllib`, `csv`, `xml.etree`, `subprocess`, `concurrent.futures`).
+- **7 provider adapters + cassette replay**: `openai`, `openai-responses`, `anthropic` (exact `0.10x` cache-read / `1.25x` cache-write billing and HTTP 529 retry), `gemini` (`thought` filtering, `thoughtSignature`, reasoning token accounting), `ollama`, `mock`, and `replay` (deterministic git-diffable JSON cassettes recorded via `--record`).
+- **Agent & composite graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, recursive Draft 2020-12 `json_schema`, `json_path`, `tool_calls` (with `arg_schemas`, `min_calls`, `max_calls`, `strict_order`), `max_turns`, `max_latency_ms`, `max_tokens` (including reasoning tokens), `max_cost_usd`, `any_of`, `all_of`, timeout-bounded `command`, and cached `llm_judge`.
+- **Multi-turn suites, checkpointing & prompt matrix**: Run stateful/arg-matched `mock_tools`, resume interrupted runs via `--checkpoint`, throttle calls with `--max-rpm`, watch suites live with `--watch`, and compare model x prompt combinations with `evalspec matrix --target ... --system-file ...`.
+- **Workbench HTML reports & statistical diffing**: Single-file dark/light workbench HTML for `run` (per-trial heatmap + turn waterfall), `diff` (inline output/tool diff, paired bootstrap 95% CI, McNemar p-value, p95 latency delta, per-grader regression attribution, `--out diff.json`), and `matrix` (Pareto plot + clickable heatmap), alongside `--junit`, `--sarif`, and `--github-summary`.
 
 ## Requirements
 
@@ -33,35 +33,25 @@
 
 ## Usage
 
-Run directly from source, via the release `evalspec-2.1.0.pyz` zipapp, or install in editable mode:
+Run directly from source, via the release `evalspec-2.2.0.pyz` zipapp, or install in editable mode:
 
 ```bash
 pip install -e .
 ```
 
-### Validate & run a suite
+### Validate, record, and run a suite
 
 ```bash
-# Offline deterministic run with JSON + interactive HTML dashboard
 python -m evalspec validate examples/re_triage_suite.json
-python -m evalspec run examples/re_triage_suite.json --provider mock --out baseline.json --html report.html
-
-# Native Anthropic or Gemini with SQLite cache and cost budget gate
-export ANTHROPIC_API_KEY="sk-ant-..."
-python -m evalspec run examples/re_triage_suite.json --provider anthropic --model claude-sonnet-4 --trials 3 --cache .evalcache.db --max-cost-usd 0.50 --out candidate.json
-
-export GEMINI_API_KEY="..."
-python -m evalspec run examples/re_triage_suite.json --provider gemini --model gemini-2.5-flash --html report.html
-
-# Local Ollama model
-python -m evalspec run examples/re_triage_suite.json --provider ollama --model qwen2.5:14b --trials 3 --out candidate.json
+python -m evalspec run examples/re_triage_suite.json --provider mock --trials 3 --record tests.cassette.json --out baseline.json --html report.html
+python -m evalspec run examples/re_triage_suite.json --provider replay --cassette tests.cassette.json --min-pass-rate 1.0
 ```
 
-### Diff two runs or compare a model matrix
+### Diff runs and compare model/prompt matrices
 
 ```bash
-python -m evalspec diff baseline.json candidate.json --fail-on-regression --min-confidence 0.95 --html diff.html --markdown --github-summary
-python -m evalspec matrix examples/re_triage_suite.json --target mock:gpt-4.1-mini --target mock:gpt-4.1-nano --html matrix.html
+python -m evalspec diff baseline.json candidate.json --fail-on-regression --min-confidence 0.95 --out diff.json --html diff.html --markdown
+python -m evalspec matrix examples/re_triage_suite.json --target mock:gpt-4.1-mini --target mock:gpt-4.1-nano --system-file v1=prompts/v1.txt --system-file v2=prompts/v2.txt --html matrix.html
 python -m evalspec init --ci
 ```
 
@@ -73,4 +63,4 @@ python -m unittest discover -s tests -v
 
 ## License
 
-MIT (see [LICENSE](LICENSE)).
+MIT, see [LICENSE](LICENSE).

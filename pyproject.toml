@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evalspec"
-version = "2.1.0"
+version = "2.2.0"
 description = "Deterministic LLM and agent evaluation harness in Python with OpenAI/Anthropic/Gemini/Ollama adapters, multi-turn tool loops, cost accounting, SQLite caching, and interactive HTML dashboards."
 readme = "README.md"
 license = { file = "LICENSE" }

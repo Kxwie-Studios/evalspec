@@ -361,6 +361,7 @@ class OpenAICompatProvider(Provider):
                 completion_tokens,
                 custom_rates=self.custom_rates,
                 cached_tokens=cached_tokens,
+                cache_read_multiplier=0.50,
             ),
             cached_tokens=cached_tokens,
             reasoning_tokens=reasoning_tokens,
@@ -509,6 +510,7 @@ class OpenAIResponsesProvider(Provider):
                 completion_tokens,
                 custom_rates=self.custom_rates,
                 cached_tokens=cached_tokens,
+                cache_read_multiplier=0.50,
             ),
             cached_tokens=cached_tokens,
             reasoning_tokens=reasoning_tokens,
@@ -755,9 +757,11 @@ class AnthropicProvider(Provider):
                 )
 
         usage = parsed.get("usage") or {}
-        prompt_tokens = int(usage.get("input_tokens") or 0)
+        uncached_input = int(usage.get("input_tokens") or 0)
         cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+        cache_creation_tokens = int(usage.get("cache_creation_input_tokens") or 0)
         completion_tokens = int(usage.get("output_tokens") or 0)
+        prompt_tokens = uncached_input + cached_tokens + cache_creation_tokens
         resp_model = str(parsed.get("model") or self.model)
         return ProviderResponse(
             content="\n".join(p for p in text_parts if p),
@@ -768,12 +772,17 @@ class AnthropicProvider(Provider):
             model=resp_model,
             cost_usd=estimate_cost_usd(
                 resp_model,
-                prompt_tokens,
+                uncached_input,
                 completion_tokens,
                 custom_rates=self.custom_rates,
                 cached_tokens=cached_tokens,
+                cached_included_in_prompt=False,
+                cache_read_multiplier=0.10,
+                cache_creation_tokens=cache_creation_tokens,
+                cache_write_multiplier=1.25,
             ),
             cached_tokens=cached_tokens,
+            cache_creation_tokens=cache_creation_tokens,
         )
 
 

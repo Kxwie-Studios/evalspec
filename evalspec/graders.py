@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 from typing import Any
 
 from .cache import ResponseCache, make_cache_key
@@ -17,6 +18,10 @@ KNOWN_GRADERS = {
     "max_latency_ms",
     "max_tokens",
     "max_cost_usd",
+    "max_turns",
+    "any_of",
+    "all_of",
+    "command",
     "llm_judge",
 }
 
@@ -375,12 +380,27 @@ def grade_assertion(
         required = list(spec.get("required", []))
         forbidden = set(spec.get("forbidden", []))
         ordered = bool(spec.get("ordered", False))
+        strict_order = bool(spec.get("strict_order", False))
+        min_calls = spec.get("min_calls")
+        max_calls = spec.get("max_calls")
+
+        if min_calls is not None and len(called_names) < int(min_calls):
+            return AssertionResult(grader, False, f"expected >= {int(min_calls)} tool calls, got {len(called_names)}")
+        if max_calls is not None and len(called_names) > int(max_calls):
+            return AssertionResult(grader, False, f"expected <= {int(max_calls)} tool calls, got {len(called_names)}")
 
         hit_forbidden = [n for n in called_names if n in forbidden]
         if hit_forbidden:
             return AssertionResult(grader, False, f"forbidden tool(s) called: {', '.join(hit_forbidden)}")
 
-        if ordered:
+        if strict_order:
+            if called_names != required:
+                return AssertionResult(
+                    grader,
+                    False,
+                    f"expected exact tool sequence {required}, got {called_names}",
+                )
+        elif ordered:
             idx = 0
             for name in called_names:
                 if idx < len(required) and name == required[idx]:
@@ -414,6 +434,23 @@ def grade_assertion(
                     False,
                     f"tool '{tool_name}' did not match expected args {expected_args!r}",
                 )
+
+        arg_schemas = spec.get("arg_schemas", {})
+        for tool_name, schema_spec in arg_schemas.items():
+            matching = [tc for tc in response.tool_calls if tc.name == tool_name]
+            if not matching:
+                return AssertionResult(grader, False, f"tool '{tool_name}' was never called")
+            if isinstance(schema_spec, dict):
+                norm_schema = (
+                    {"type": "object", **schema_spec}
+                    if "type" not in schema_spec
+                    and ("required" in schema_spec or "properties" in schema_spec or "additionalProperties" in schema_spec)
+                    else schema_spec
+                )
+                errs = [_validate_schema_node(tc.arguments, norm_schema, f"${tool_name}") for tc in matching]
+                if all(e is not None for e in errs):
+                    return AssertionResult(grader, False, errs[0] or f"tool '{tool_name}' args failed schema")
+
         return AssertionResult(grader, True, f"tool trajectory valid ({len(called_names)} calls)")
 
     if grader == "max_latency_ms":
@@ -427,12 +464,21 @@ def grade_assertion(
 
     if grader == "max_tokens":
         limit = int(spec.get("limit", 0))
-        total = response.prompt_tokens + response.completion_tokens
+        total = response.prompt_tokens + response.completion_tokens + response.reasoning_tokens
         ok = total <= limit
         return AssertionResult(
             grader,
             ok,
             f"{total} tokens <= {limit}" if ok else f"{total} tokens exceeded {limit}",
+        )
+
+    if grader == "max_turns":
+        limit = int(spec.get("limit", 1))
+        ok = response.turns <= limit
+        return AssertionResult(
+            grader,
+            ok,
+            f"{response.turns} turns <= {limit}" if ok else f"{response.turns} turns exceeded {limit}",
         )
 
     if grader == "max_cost_usd":
@@ -443,6 +489,74 @@ def grade_assertion(
             ok,
             f"${response.cost_usd:.6f} <= ${limit:.6f}" if ok else f"${response.cost_usd:.6f} exceeded ${limit:.6f}",
         )
+
+    if grader == "any_of":
+        subs = spec.get("assertions") or []
+        if not isinstance(subs, list) or not subs:
+            return AssertionResult(grader, False, "any_of requires non-empty 'assertions'")
+        sub_results = [
+            grade_assertion(s, response, judge_provider=judge_provider, case=case, cache=cache)
+            for s in subs
+        ]
+        ok = any(r.passed for r in sub_results)
+        j_toks = sum(r.judge_tokens for r in sub_results)
+        j_cost = sum(r.judge_cost_usd for r in sub_results)
+        detail = (
+            f"matched {next(r.grader for r in sub_results if r.passed)}"
+            if ok
+            else "none matched: " + "; ".join(f"{r.grader}: {r.detail}" for r in sub_results)
+        )
+        return AssertionResult(grader, ok, detail, judge_tokens=j_toks, judge_cost_usd=j_cost)
+
+    if grader == "all_of":
+        subs = spec.get("assertions") or []
+        if not isinstance(subs, list) or not subs:
+            return AssertionResult(grader, False, "all_of requires non-empty 'assertions'")
+        sub_results = [
+            grade_assertion(s, response, judge_provider=judge_provider, case=case, cache=cache)
+            for s in subs
+        ]
+        failed = [r for r in sub_results if not r.passed]
+        ok = not failed
+        j_toks = sum(r.judge_tokens for r in sub_results)
+        j_cost = sum(r.judge_cost_usd for r in sub_results)
+        detail = (
+            f"all {len(sub_results)} assertions passed"
+            if ok
+            else "; ".join(f"{r.grader}: {r.detail}" for r in failed)
+        )
+        return AssertionResult(grader, ok, detail, judge_tokens=j_toks, judge_cost_usd=j_cost)
+
+    if grader == "command":
+        cmd = spec.get("cmd")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            return AssertionResult(grader, False, "command grader requires non-empty string list 'cmd'")
+        timeout_s = max(0.1, float(spec.get("timeout_s", 10.0)))
+        expected_exit = int(spec.get("expected_exit", 0))
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=text,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return AssertionResult(grader, False, f"command timed out after {timeout_s:.1f}s")
+        except OSError as err:
+            return AssertionResult(grader, False, f"command failed to start: {err}")
+        if proc.returncode != expected_exit:
+            snippet = (proc.stderr or proc.stdout or "").strip()[:120]
+            return AssertionResult(
+                grader,
+                False,
+                f"exit {proc.returncode} != {expected_exit}" + (f": {snippet}" if snippet else ""),
+            )
+        needle = spec.get("stdout_contains")
+        if needle is not None and str(needle) not in (proc.stdout or ""):
+            return AssertionResult(grader, False, f"stdout missing {needle!r}")
+        return AssertionResult(grader, True, f"command exited {proc.returncode}")
 
     if grader == "llm_judge":
         return _grade_llm_judge(spec, response, judge_provider, case, cache=cache)

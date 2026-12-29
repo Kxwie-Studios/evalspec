@@ -1,4 +1,5 @@
 from .cache import ResponseCache
+from .cassette import CassetteStore, RateLimiter, RecordingProvider, ReplayProvider
 from .diff import DiffReport, diff_runs
 from .html_report import render_diff_html, render_matrix_html, render_run_html
 from .models import (
@@ -26,13 +27,14 @@ from .providers import (
 from .report import format_junit_xml, format_sarif
 from .runner import load_suite, run_matrix, run_suite, validate_suite
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 __all__ = [
     "__version__",
     "AnthropicProvider",
     "AssertionResult",
     "CaseResult",
+    "CassetteStore",
     "DiffReport",
     "EvalCase",
     "EvalSuite",
@@ -45,6 +47,9 @@ __all__ = [
     "OpenAIResponsesProvider",
     "Provider",
     "ProviderResponse",
+    "RateLimiter",
+    "RecordingProvider",
+    "ReplayProvider",
     "ResponseCache",
     "SuiteResult",
     "ToolCall",

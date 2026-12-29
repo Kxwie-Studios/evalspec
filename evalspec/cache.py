@@ -97,6 +97,7 @@ class ResponseCache:
             turns=int(data.get("turns", 1)),
             cached=True,
             cached_tokens=int(data.get("cached_tokens", 0)),
+            cache_creation_tokens=int(data.get("cache_creation_tokens", 0)),
             reasoning_tokens=int(data.get("reasoning_tokens", 0)),
             trace=list(data.get("trace", [])),
         )
@@ -117,6 +118,7 @@ class ResponseCache:
                 "prompt_tokens": response.prompt_tokens,
                 "completion_tokens": response.completion_tokens,
                 "cached_tokens": response.cached_tokens,
+                "cache_creation_tokens": response.cache_creation_tokens,
                 "reasoning_tokens": response.reasoning_tokens,
                 "model": response.model,
                 "cost_usd": response.cost_usd,

@@ -1,14 +1,17 @@
 import json
 import math
 import re
+import threading
 import tomllib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from .cache import ResponseCache, make_cache_key
+from .cassette import RateLimiter
 from .datasets import expand_dataset_cases
-from .graders import KNOWN_GRADERS, grade_assertion
+from .graders import KNOWN_GRADERS, _strict_equals, grade_assertion
 from .models import (
     AssertionResult,
     CaseResult,
@@ -116,6 +119,79 @@ def _validate_schema_spec(schema: Any, ctx: str, errors: list[str]) -> None:
                 errors.append(f"{ctx} invalid schema pattern: {err}")
 
 
+def _validate_assertion_spec(assertion: Any, ctx: str, errors: list[str]) -> None:
+    if not isinstance(assertion, dict):
+        errors.append(f"{ctx} must be an object")
+        return
+    gtype = assertion.get("type")
+    if gtype not in KNOWN_GRADERS:
+        errors.append(f"{ctx} unknown grader '{gtype}'")
+        return
+    if gtype == "regex":
+        pat = assertion.get("pattern")
+        if not isinstance(pat, str) or not pat:
+            errors.append(f"{ctx} regex requires non-empty 'pattern'")
+        else:
+            try:
+                re.compile(pat)
+            except re.error as err:
+                errors.append(f"{ctx} invalid regex: {err}")
+    elif gtype == "json_schema":
+        schema_obj = assertion.get("schema") if "schema" in assertion else {
+            k: v for k, v in assertion.items() if k != "type"
+        }
+        _validate_schema_spec(schema_obj, ctx, errors)
+    elif gtype == "json_path":
+        jp = assertion.get("path")
+        if not isinstance(jp, str) or not jp.strip():
+            errors.append(f"{ctx} json_path requires non-empty 'path'")
+    elif gtype == "tool_calls":
+        for field_name in ("required", "forbidden"):
+            if field_name in assertion:
+                val = assertion[field_name]
+                if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                    errors.append(f"{ctx} '{field_name}' must be a list of strings")
+        if "args" in assertion:
+            ac = assertion["args"]
+            if not isinstance(ac, dict) or not all(isinstance(v, dict) for v in ac.values()):
+                errors.append(f"{ctx} 'args' must map tool name to argument object")
+        if "arg_schemas" in assertion:
+            asc = assertion["arg_schemas"]
+            if not isinstance(asc, dict):
+                errors.append(f"{ctx} 'arg_schemas' must map tool name to schema object")
+            else:
+                for tname, sub_schema in asc.items():
+                    _validate_schema_spec(sub_schema, f"{ctx}.arg_schemas.{tname}", errors)
+        for bound_field in ("min_calls", "max_calls"):
+            if bound_field in assertion:
+                bv = assertion[bound_field]
+                if isinstance(bv, bool) or not isinstance(bv, int) or bv < 0:
+                    errors.append(f"{ctx} '{bound_field}' must be a non-negative integer")
+    elif gtype in ("max_latency_ms", "max_tokens", "max_cost_usd"):
+        lim = assertion.get("limit")
+        if isinstance(lim, bool) or not isinstance(lim, (int, float)) or lim < 0:
+            errors.append(f"{ctx} {gtype} requires non-negative numeric 'limit'")
+    elif gtype == "max_turns":
+        lim = assertion.get("limit")
+        if isinstance(lim, bool) or not isinstance(lim, int) or lim < 1:
+            errors.append(f"{ctx} max_turns requires positive integer 'limit'")
+    elif gtype in ("any_of", "all_of"):
+        subs = assertion.get("assertions")
+        if not isinstance(subs, list) or not subs:
+            errors.append(f"{ctx} {gtype} requires non-empty 'assertions'")
+        else:
+            for s_idx, sub in enumerate(subs):
+                _validate_assertion_spec(sub, f"{ctx}.{gtype}[{s_idx}]", errors)
+    elif gtype == "command":
+        cmd = assertion.get("cmd")
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            errors.append(f"{ctx} command requires non-empty string list 'cmd'")
+    elif gtype == "llm_judge":
+        rubric = assertion.get("rubric")
+        if not isinstance(rubric, str) or not rubric.strip():
+            errors.append(f"{ctx} llm_judge requires non-empty 'rubric'")
+
+
 def validate_suite_data(raw: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(raw, dict):
@@ -166,49 +242,7 @@ def validate_suite_data(raw: Any) -> list[str]:
             errors.append(f"case '{label}' missing non-empty 'assertions'")
             continue
         for a_idx, assertion in enumerate(assertions):
-            if not isinstance(assertion, dict):
-                errors.append(f"case '{label}' assertion[{a_idx}] must be an object")
-                continue
-            gtype = assertion.get("type")
-            if gtype not in KNOWN_GRADERS:
-                errors.append(f"case '{label}' assertion[{a_idx}] unknown grader '{gtype}'")
-                continue
-            if gtype == "regex":
-                pat = assertion.get("pattern")
-                if not isinstance(pat, str) or not pat:
-                    errors.append(f"case '{label}' assertion[{a_idx}] regex requires non-empty 'pattern'")
-                else:
-                    try:
-                        re.compile(pat)
-                    except re.error as err:
-                        errors.append(f"case '{label}' assertion[{a_idx}] invalid regex: {err}")
-            elif gtype == "json_schema":
-                schema_obj = assertion.get("schema") if "schema" in assertion else {
-                    k: v for k, v in assertion.items() if k != "type"
-                }
-                _validate_schema_spec(schema_obj, f"case '{label}' assertion[{a_idx}]", errors)
-            elif gtype == "json_path":
-                jp = assertion.get("path")
-                if not isinstance(jp, str) or not jp.strip():
-                    errors.append(f"case '{label}' assertion[{a_idx}] json_path requires non-empty 'path'")
-            elif gtype == "tool_calls":
-                for field_name in ("required", "forbidden"):
-                    if field_name in assertion:
-                        val = assertion[field_name]
-                        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
-                            errors.append(f"case '{label}' assertion[{a_idx}] '{field_name}' must be a list of strings")
-                if "args" in assertion:
-                    ac = assertion["args"]
-                    if not isinstance(ac, dict) or not all(isinstance(v, dict) for v in ac.values()):
-                        errors.append(f"case '{label}' assertion[{a_idx}] 'args' must map tool name to argument object")
-            elif gtype in ("max_latency_ms", "max_tokens", "max_cost_usd"):
-                lim = assertion.get("limit")
-                if isinstance(lim, bool) or not isinstance(lim, (int, float)) or lim < 0:
-                    errors.append(f"case '{label}' assertion[{a_idx}] {gtype} requires non-negative numeric 'limit'")
-            elif gtype == "llm_judge":
-                rubric = assertion.get("rubric")
-                if not isinstance(rubric, str) or not rubric.strip():
-                    errors.append(f"case '{label}' assertion[{a_idx}] llm_judge requires non-empty 'rubric'")
+            _validate_assertion_spec(assertion, f"case '{label}' assertion[{a_idx}]", errors)
     return errors
 
 
@@ -226,11 +260,48 @@ def _percentile(values: list[float], p: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
 
 
-def _resolve_mock_tool(tool_name: str, arguments: dict[str, Any], mock_tools: dict[str, Any]) -> str:
+def _match_mock_rules(rules: list[Any], arguments: dict[str, Any], default_val: Any = None) -> Any:
+    fallback = default_val
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        if "default" in rule and "when" not in rule:
+            fallback = rule["default"]
+            continue
+        when = rule.get("when")
+        if isinstance(when, dict) and all(
+            k in arguments and _strict_equals(arguments[k], v) for k, v in when.items()
+        ):
+            return rule.get("response")
+    if fallback is not None:
+        return fallback
+    return {"error": "no mock_tools rule matched arguments"}
+
+
+def _resolve_mock_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    mock_tools: dict[str, Any],
+    call_counts: dict[str, int] | None = None,
+) -> str:
     if tool_name not in mock_tools:
         return json.dumps({"error": f"mock tool '{tool_name}' is not configured"})
+    idx = 0
+    if call_counts is not None:
+        idx = call_counts.get(tool_name, 0)
+        call_counts[tool_name] = idx + 1
     handler = mock_tools[tool_name]
-    result = handler(arguments) if callable(handler) else handler
+    if callable(handler):
+        result = handler(arguments)
+    elif isinstance(handler, list):
+        result = _match_mock_rules(handler, arguments)
+    elif isinstance(handler, dict) and isinstance(handler.get("sequence"), list) and handler["sequence"]:
+        seq = handler["sequence"]
+        result = seq[min(idx, len(seq) - 1)]
+    elif isinstance(handler, dict) and isinstance(handler.get("cases"), list):
+        result = _match_mock_rules(handler["cases"], arguments, handler.get("default"))
+    else:
+        result = handler
     return result if isinstance(result, str) else json.dumps(result)
 
 
@@ -240,6 +311,7 @@ def _invoke_provider(
     provider: Provider,
     trial: int,
     cache: ResponseCache | None,
+    rate_limiter: RateLimiter | None = None,
 ) -> ProviderResponse:
     sys_msg = case.system or suite.system
     initial_messages: list[dict[str, Any]] = [{"role": "user", "content": case.prompt}]
@@ -272,10 +344,12 @@ def _invoke_provider(
         messages = list(initial_messages)
         all_calls: list[ToolCall] = []
         trace: list[dict[str, Any]] = []
+        call_counts: dict[str, int] = {}
         total_latency = 0.0
         total_pt = 0
         total_ct = 0
         total_cached = 0
+        total_cache_create = 0
         total_reasoning = 0
         total_cost = 0.0
         turns = 0
@@ -283,12 +357,15 @@ def _invoke_provider(
         last_model = provider.model
 
         for turn_idx in range(case.max_turns):
+            if rate_limiter is not None:
+                rate_limiter.acquire()
             resp = provider.complete_messages(messages, case.tools, sys_msg, case=case)
             turns += 1
             total_latency += resp.latency_ms
             total_pt += resp.prompt_tokens
             total_ct += resp.completion_tokens
             total_cached += resp.cached_tokens
+            total_cache_create += resp.cache_creation_tokens
             total_reasoning += resp.reasoning_tokens
             total_cost += resp.cost_usd
             last_content = resp.content
@@ -300,6 +377,7 @@ def _invoke_provider(
                 "latency_ms": round(resp.latency_ms, 2),
                 "prompt_tokens": resp.prompt_tokens,
                 "completion_tokens": resp.completion_tokens,
+                "reasoning_tokens": resp.reasoning_tokens,
                 "content": resp.content,
                 "tool_calls": [
                     {"id": tc.id or f"call_{turn_idx}_{idx}", "name": tc.name, "arguments": tc.arguments}
@@ -320,7 +398,7 @@ def _invoke_provider(
                 if tc.thought_signature:
                     call_dict["thought_signature"] = tc.thought_signature
                 wire_calls.append(call_dict)
-                tool_out = _resolve_mock_tool(tc.name, tc.arguments, case.mock_tools)
+                tool_out = _resolve_mock_tool(tc.name, tc.arguments, case.mock_tools, call_counts)
                 turn_entry["tool_results"].append({"tool_call_id": cid, "name": tc.name, "output": tool_out})
                 tool_msgs.append(
                     {
@@ -345,10 +423,13 @@ def _invoke_provider(
             turns=turns,
             cached=False,
             cached_tokens=total_cached,
+            cache_creation_tokens=total_cache_create,
             reasoning_tokens=total_reasoning,
             trace=trace,
         )
     else:
+        if rate_limiter is not None:
+            rate_limiter.acquire()
         single = provider.complete(case, suite.system)
         trace = single.trace or [
             {
@@ -356,6 +437,7 @@ def _invoke_provider(
                 "latency_ms": round(single.latency_ms, 2),
                 "prompt_tokens": single.prompt_tokens,
                 "completion_tokens": single.completion_tokens,
+                "reasoning_tokens": single.reasoning_tokens,
                 "content": single.content,
                 "tool_calls": [
                     {"id": tc.id or f"call_0_{idx}", "name": tc.name, "arguments": tc.arguments}
@@ -375,6 +457,7 @@ def _invoke_provider(
             turns=single.turns,
             cached=single.cached,
             cached_tokens=single.cached_tokens,
+            cache_creation_tokens=single.cache_creation_tokens,
             reasoning_tokens=single.reasoning_tokens,
             trace=trace,
         )
@@ -384,6 +467,105 @@ def _invoke_provider(
     return combined
 
 
+def _trial_to_dict(tr: TrialResult) -> dict[str, Any]:
+    return {
+        "trial": tr.trial,
+        "passed": tr.passed,
+        "latency_ms": tr.latency_ms,
+        "total_tokens": tr.total_tokens,
+        "assertions": [
+            {
+                "grader": a.grader,
+                "passed": a.passed,
+                "detail": a.detail,
+                "score": a.score,
+                "judge_tokens": a.judge_tokens,
+                "judge_cost_usd": a.judge_cost_usd,
+            }
+            for a in tr.assertions
+        ],
+        "output_preview": tr.output_preview,
+        "output": tr.output,
+        "prompt_tokens": tr.prompt_tokens,
+        "completion_tokens": tr.completion_tokens,
+        "cost_usd": tr.cost_usd,
+        "tool_calls": [
+            {"name": tc.name, "arguments": tc.arguments, "id": tc.id, "thought_signature": tc.thought_signature}
+            for tc in tr.tool_calls
+        ],
+        "turns": tr.turns,
+        "cached": tr.cached,
+        "error": tr.error,
+        "cached_tokens": tr.cached_tokens,
+        "cache_creation_tokens": tr.cache_creation_tokens,
+        "reasoning_tokens": tr.reasoning_tokens,
+        "judge_tokens": tr.judge_tokens,
+        "judge_cost_usd": tr.judge_cost_usd,
+        "trace": tr.trace,
+    }
+
+
+def _trial_from_dict(d: dict[str, Any]) -> TrialResult:
+    return TrialResult(
+        trial=int(d["trial"]),
+        passed=bool(d["passed"]),
+        latency_ms=float(d["latency_ms"]),
+        total_tokens=int(d["total_tokens"]),
+        assertions=[
+            AssertionResult(
+                grader=str(a["grader"]),
+                passed=bool(a["passed"]),
+                detail=str(a["detail"]),
+                score=a.get("score"),
+                judge_tokens=int(a.get("judge_tokens", 0)),
+                judge_cost_usd=float(a.get("judge_cost_usd", 0.0)),
+            )
+            for a in d.get("assertions", [])
+        ],
+        output_preview=str(d.get("output_preview", "")),
+        output=str(d.get("output", "")),
+        prompt_tokens=int(d.get("prompt_tokens", 0)),
+        completion_tokens=int(d.get("completion_tokens", 0)),
+        cost_usd=float(d.get("cost_usd", 0.0)),
+        tool_calls=[
+            ToolCall(
+                name=str(tc["name"]),
+                arguments=dict(tc.get("arguments") or {}),
+                id=str(tc.get("id", "")),
+                thought_signature=str(tc.get("thought_signature", "")),
+            )
+            for tc in d.get("tool_calls", [])
+        ],
+        turns=int(d.get("turns", 1)),
+        cached=bool(d.get("cached", False)),
+        error=d.get("error"),
+        cached_tokens=int(d.get("cached_tokens", 0)),
+        cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
+        reasoning_tokens=int(d.get("reasoning_tokens", 0)),
+        judge_tokens=int(d.get("judge_tokens", 0)),
+        judge_cost_usd=float(d.get("judge_cost_usd", 0.0)),
+        trace=list(d.get("trace", [])),
+    )
+
+
+def _load_checkpoints(path: Path) -> dict[tuple[str, int], TrialResult]:
+    out: dict[tuple[str, int], TrialResult] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+            cid = str(row["case_id"])
+            tnum = int(row["trial"])
+            out[(cid, tnum)] = _trial_from_dict(row["result"])
+        except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+    return out
+
+
 def _run_trial(
     case: EvalCase,
     suite: EvalSuite,
@@ -391,9 +573,10 @@ def _run_trial(
     trial: int,
     cache: ResponseCache | None,
     judge_provider: Provider | None,
+    rate_limiter: RateLimiter | None = None,
 ) -> TrialResult:
     try:
-        resp = _invoke_provider(case, suite, provider, trial, cache)
+        resp = _invoke_provider(case, suite, provider, trial, cache, rate_limiter=rate_limiter)
     except Exception as err:
         err_msg = str(err)
         return TrialResult(
@@ -421,7 +604,7 @@ def _run_trial(
     preview = resp.content.replace("\n", " ").strip()[:120]
     judge_toks = sum(a.judge_tokens for a in assertions)
     judge_cost = sum(a.judge_cost_usd for a in assertions)
-    total_toks = resp.prompt_tokens + resp.completion_tokens + judge_toks
+    total_toks = resp.prompt_tokens + resp.completion_tokens + resp.reasoning_tokens + judge_toks
     return TrialResult(
         trial=trial,
         passed=passed,
@@ -438,6 +621,7 @@ def _run_trial(
         cached=resp.cached,
         error=None,
         cached_tokens=resp.cached_tokens,
+        cache_creation_tokens=resp.cache_creation_tokens,
         reasoning_tokens=resp.reasoning_tokens,
         judge_tokens=judge_toks,
         judge_cost_usd=judge_cost,
@@ -453,6 +637,9 @@ def run_suite(
     tag_filter: str | None = None,
     cache: ResponseCache | None = None,
     judge_provider: Provider | None = None,
+    rate_limiter: RateLimiter | None = None,
+    checkpoint_path: str | Path | None = None,
+    progress_cb: Callable[[str, int, int, int, TrialResult], None] | None = None,
 ) -> SuiteResult:
     trials = max(1, trials)
     selected = [
@@ -461,35 +648,56 @@ def run_suite(
     if not selected:
         raise ValueError(f"no cases matched tag '{tag_filter}'")
 
-    tasks = [(c_idx, t_num) for c_idx in range(len(selected)) for t_num in range(1, trials + 1)]
-    buckets: list[list[TrialResult | None]] = [[None] * trials for _ in selected]
+    ckpt_file = Path(checkpoint_path) if checkpoint_path else None
+    restored = _load_checkpoints(ckpt_file) if ckpt_file is not None else {}
+    ckpt_lock = threading.Lock()
+    prog_lock = threading.Lock()
 
-    max_workers = max(1, min(workers, len(tasks)))
+    tasks = [(c_idx, t_num) for c_idx in range(len(selected)) for t_num in range(1, trials + 1)]
+    total_tasks = len(tasks)
+    completed = 0
+    buckets: list[list[TrialResult | None]] = [[None] * trials for _ in selected]
+    pending: list[tuple[int, int]] = []
+
+    for c_idx, t_num in tasks:
+        cid = selected[c_idx].id
+        if (cid, t_num) in restored:
+            tr = restored[(cid, t_num)]
+            buckets[c_idx][t_num - 1] = tr
+            completed += 1
+            if progress_cb is not None:
+                progress_cb(cid, t_num, completed, total_tasks, tr)
+        else:
+            pending.append((c_idx, t_num))
+
+    def _execute_one(c_idx: int, t_num: int) -> tuple[int, int, TrialResult]:
+        nonlocal completed
+        case = selected[c_idx]
+        tr = _run_trial(case, suite, provider, t_num, cache, judge_provider, rate_limiter=rate_limiter)
+        if ckpt_file is not None:
+            record = json.dumps({"case_id": case.id, "trial": t_num, "result": _trial_to_dict(tr)}, separators=(",", ":"))
+            with ckpt_lock:
+                ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+                with ckpt_file.open("a", encoding="utf-8") as fh:
+                    fh.write(record + "\n")
+        with prog_lock:
+            completed += 1
+            done_now = completed
+        if progress_cb is not None:
+            progress_cb(case.id, t_num, done_now, total_tasks, tr)
+        return c_idx, t_num, tr
+
+    max_workers = max(1, min(workers, len(pending))) if pending else 1
     if max_workers == 1:
-        for c_idx, t_num in tasks:
-            buckets[c_idx][t_num - 1] = _run_trial(
-                selected[c_idx], suite, provider, t_num, cache, judge_provider
-            )
+        for c_idx, t_num in pending:
+            _, _, tr = _execute_one(c_idx, t_num)
+            buckets[c_idx][t_num - 1] = tr
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [
-                (
-                    c_idx,
-                    t_num,
-                    pool.submit(
-                        _run_trial,
-                        selected[c_idx],
-                        suite,
-                        provider,
-                        t_num,
-                        cache,
-                        judge_provider,
-                    ),
-                )
-                for c_idx, t_num in tasks
-            ]
-            for c_idx, t_num, fut in futs:
-                buckets[c_idx][t_num - 1] = fut.result()
+            futs = [pool.submit(_execute_one, c_idx, t_num) for c_idx, t_num in pending]
+            for fut in futs:
+                c_idx, t_num, tr = fut.result()
+                buckets[c_idx][t_num - 1] = tr
 
     results: list[CaseResult] = []
     for case, raw_trials in zip(selected, buckets):
@@ -567,6 +775,7 @@ def run_matrix(
     tag_filter: str | None = None,
     cache: ResponseCache | None = None,
     judge_provider: Provider | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> MatrixResult:
     entries: list[MatrixEntry] = []
     for label, provider, system_override in targets:
@@ -589,6 +798,7 @@ def run_matrix(
             tag_filter=tag_filter,
             cache=cache,
             judge_provider=judge_provider,
+            rate_limiter=rate_limiter,
         )
         entries.append(MatrixEntry(label=label, result=res))
     return MatrixResult(suite=suite.name, trials_per_case=max(1, trials), entries=entries)

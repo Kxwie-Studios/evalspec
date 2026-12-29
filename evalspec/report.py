@@ -116,7 +116,7 @@ def format_junit_xml(result: SuiteResult) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suite_el, encoding="unicode") + "\n"
 
 
-def format_sarif(result: SuiteResult, version: str = "2.1.0") -> str:
+def format_sarif(result: SuiteResult, version: str = "2.2.0") -> str:
     results_list = []
     for case in result.cases:
         if case.passed:
@@ -165,8 +165,10 @@ def format_diff_text(diff: DiffReport) -> str:
         f"baseline={diff.baseline_model} ({diff.baseline_pass_rate * 100:.1f}%) -> candidate={diff.candidate_model} ({diff.candidate_pass_rate * 100:.1f}%)",
         (
             f"delta={diff.pass_rate_delta * 100:+.1f}%  mean_trial={diff.mean_trial_pass_rate_delta * 100:+.1f}%  "
-            f"p50_latency={diff.p50_latency_delta_ms:+.1f}ms  tokens={diff.total_tokens_delta:+d}  cost={diff.total_cost_delta_usd:+.5f} USD  "
-            f"mcnemar_p={diff.mcnemar_p_value:.4f}"
+            f"ci95=[{diff.bootstrap_ci_low * 100:+.1f}%,{diff.bootstrap_ci_high * 100:+.1f}%]  "
+            f"p50={diff.p50_latency_delta_ms:+.1f}ms  p95={diff.p95_latency_delta_ms:+.1f}ms  "
+            f"tokens={diff.total_tokens_delta:+d}  cost={diff.total_cost_delta_usd:+.5f} USD  "
+            f"mcnemar_p={diff.mcnemar_p_value:.4f}  boot_p={diff.bootstrap_p_value:.4f}"
         ),
         (
             f"regressions={len(diff.regressions)}  partial_regressions={len(diff.partial_regressions)}  "
@@ -184,6 +186,9 @@ def format_diff_text(diff: DiffReport) -> str:
         lines.append("Added: " + ", ".join(diff.added_cases))
     if diff.removed_cases:
         lines.append("Removed: " + ", ".join(diff.removed_cases))
+    if diff.grader_regressions:
+        parts = [f"{g}={cnt}" for g, cnt in diff.grader_regressions.items()]
+        lines.append("Grader regressions: " + ", ".join(parts))
     return "\n".join(lines) + "\n"
 
 
@@ -195,8 +200,8 @@ def format_diff_markdown(diff: DiffReport) -> str:
         "| :--- | :--- |",
         f"| Baseline | `{_md_cell(diff.baseline_model)}` (`{diff.baseline_pass_rate * 100:.1f}%`) |",
         f"| Candidate | `{_md_cell(diff.candidate_model)}` (`{diff.candidate_pass_rate * 100:.1f}%`) |",
-        f"| Pass rate delta | `{diff.pass_rate_delta * 100:+.1f}%` (mean trial `{diff.mean_trial_pass_rate_delta * 100:+.1f}%`, p=`{diff.mcnemar_p_value:.4f}`) |",
-        f"| p50 latency delta | `{diff.p50_latency_delta_ms:+.1f}ms` |",
+        f"| Pass rate delta | `{diff.pass_rate_delta * 100:+.1f}%` (mean trial `{diff.mean_trial_pass_rate_delta * 100:+.1f}%`, 95% CI `[{diff.bootstrap_ci_low * 100:+.1f}%, {diff.bootstrap_ci_high * 100:+.1f}%]`, McNemar p=`{diff.mcnemar_p_value:.4f}`, boot p=`{diff.bootstrap_p_value:.4f}`) |",
+        f"| Latency delta | p50 `{diff.p50_latency_delta_ms:+.1f}ms` · p95 `{diff.p95_latency_delta_ms:+.1f}ms` |",
         f"| Token / Cost delta | `{diff.total_tokens_delta:+d}` tokens · `{diff.total_cost_delta_usd:+.5f}` USD |",
         f"| Regressions / Partial | `{len(diff.regressions)}` / `{len(diff.partial_regressions)}` |",
         f"| Improvements / Partial | `{len(diff.improvements)}` / `{len(diff.partial_improvements)}` |",

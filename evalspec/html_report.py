@@ -9,181 +9,280 @@ from .models import MatrixResult, SuiteResult
 
 _PLACEHOLDER_RE = re.compile(r"__(TITLE|MODE|PAYLOAD_JSON)__")
 
-_HTML_SHELL = """<!DOCTYPE html>
+_HTML_SHELL = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>evalspec - __TITLE__</title>
 <style>
-:root{--bg:#08090a;--elev:#0f1115;--card:rgba(255,255,255,.028);--card-h:rgba(255,255,255,.055);--bd:rgba(255,255,255,.09);--bd-h:rgba(255,255,255,.2);--ink:#f3f4f6;--ink2:#9ba1ae;--ink3:#6e7585;--ok:#34d399;--warn:#f59e0b;--bad:#f87171;--info:#60a5fa;--purple:#a78bfa;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-[data-theme="light"]{--bg:#f8f9fb;--elev:#ffffff;--card:#ffffff;--card-h:#f2f4f8;--bd:rgba(15,17,21,.1);--bd-h:rgba(15,17,21,.22);--ink:#0f1115;--ink2:#4b5262;--ink3:#697284;--ok:#059669;--warn:#d97706;--bad:#dc2626;--info:#2563eb;--purple:#7c3aed}
-*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
-button,input,select{font:inherit;color:inherit}button{cursor:pointer}
-.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(14px);border-bottom:1px solid var(--bd);flex-wrap:wrap}
-.brand{display:flex;align-items:center;gap:10px;font-weight:600;letter-spacing:-.02em}
-.ver{font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid var(--bd);color:var(--ink2)}
-.btn{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--ink);font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:6px}
-.btn:hover{border-color:var(--bd-h);background:var(--card-h)}
-.btn.active{background:color-mix(in srgb,var(--ink) 12%,transparent);border-color:var(--bd-h)}
-.wrap{max-width:1320px;margin:0 auto;padding:18px 20px 54px;display:grid;gap:16px}
-.kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
-.kpi{border:1px solid var(--bd);border-radius:11px;background:var(--card);padding:12px 14px}
-.kpi .k{font-size:11px;color:var(--ink3);display:block;text-transform:uppercase;letter-spacing:.04em}
-.kpi .v{font-family:var(--mono);font-size:20px;font-weight:600;margin-top:3px;display:block}
-.kpi .s{font-family:var(--mono);font-size:11px;color:var(--ink2)}
-.card{border:1px solid var(--bd);border-radius:12px;background:var(--card);padding:15px 16px}
-.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap}
-.card-title{margin:0;font-size:13.5px;font-weight:600}
-.muted{color:var(--ink3);font-size:12px}.mono{font-family:var(--mono)}
-.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.search{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--bd);background:var(--elev);font-size:12px;min-width:220px}
-.pill{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:6px;border:1px solid var(--bd);color:var(--ink2);display:inline-flex;align-items:center;gap:4px}
-.pill.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
-.pill.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}
-.pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
-.pill.info{color:var(--info);border-color:color-mix(in srgb,var(--info) 40%,transparent)}
-.pill.purple{color:var(--purple);border-color:color-mix(in srgb,var(--purple) 40%,transparent)}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-th{text-align:left;font-size:11px;font-weight:600;color:var(--ink3);padding:8px 10px;border-bottom:1px solid var(--bd);font-family:var(--mono)}
-td{padding:8px 10px;border-bottom:1px solid var(--bd);vertical-align:top}
-tr.case-row{cursor:pointer}tr.case-row:hover{background:var(--card-h)}
-.drawer{background:var(--elev);padding:12px 14px;border-radius:9px;border:1px solid var(--bd);margin:6px 0}
-.pre{font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;max-height:240px;overflow:auto;color:var(--ink2);margin:6px 0}
-.trace-step{border-left:2px solid var(--bd-h);padding:4px 0 6px 10px;margin:6px 0}
-.split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.chart-svg{width:100%;height:auto;display:block}
-@media(max-width:980px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:1fr}}
+:root{
+  --bg:#111317;--panel:#15181e;--surface:#1a1e26;--hover:#1f242e;--sel:#222a38;
+  --line:#252a35;--line2:#313847;--ink:#d8dde7;--ink2:#929cae;--ink3:#636d80;
+  --accent:#4c8bf5;--ok:#62b88f;--warn:#d19a66;--bad:#e06c75;--purple:#b48ead;
+  --mono:"JetBrains Mono",Consolas,"Cascadia Mono",ui-monospace,monospace;
+  --sans:"Segoe UI",Inter,-apple-system,sans-serif;
+}
+[data-theme="light"]{
+  --bg:#f4f6f9;--panel:#ffffff;--surface:#eef1f6;--hover:#e7ebf2;--sel:#dde6f5;
+  --line:#d5dce6;--line2:#bcc6d6;--ink:#131720;--ink2:#455066;--ink3:#6a768d;
+  --accent:#2563eb;--ok:#059669;--warn:#b45309;--bad:#dc2626;--purple:#7c3aed;
+}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#2b313e transparent}
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#2b313e}
+::-webkit-scrollbar-thumb:hover{background:#3b4456}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:12px;line-height:1.4;overflow:hidden;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+
+.shell{display:grid;grid-template-rows:32px auto 1fr 22px;height:100vh}
+.topbar{display:flex;align-items:center;justify-content:space-between;background:var(--panel);border-bottom:1px solid var(--line);padding:0 10px;gap:10px;user-select:none}
+.brand-row{display:flex;align-items:center;gap:8px;min-width:0}
+.brand-title{font-weight:600;font-size:12.5px;letter-spacing:-.01em}
+.mode-tag{font-family:var(--mono);font-size:10px;padding:1px 5px;border:1px solid var(--line2);background:var(--surface);color:var(--accent);text-transform:uppercase}
+.subtitle{font-family:var(--mono);font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vsep{width:1px;height:14px;background:var(--line2);flex-shrink:0}
+.toolbar{display:flex;align-items:center;gap:3px;flex-shrink:0}
+.tb-btn{background:transparent;color:var(--ink2);border:1px solid transparent;padding:2px 8px;height:24px;font-size:11.5px;border-radius:2px;display:inline-flex;align-items:center;gap:5px}
+.tb-btn:hover{background:var(--hover);color:var(--ink);border-color:var(--line)}
+.tb-btn.active{background:var(--sel);color:var(--ink);border-color:var(--line2)}
+
+.meta-strip{display:flex;align-items:center;gap:0;background:var(--bg);border-bottom:1px solid var(--line);overflow-x:auto;font-family:var(--mono);font-size:11px}
+.meta-cell{padding:4px 12px;border-right:1px solid var(--line);white-space:nowrap;display:flex;align-items:baseline;gap:6px}
+.meta-k{color:var(--ink3);font-size:10px;text-transform:uppercase;letter-spacing:.04em}
+.meta-v{color:var(--ink);font-weight:600}
+.meta-v.ok{color:var(--ok)}.meta-v.warn{color:var(--warn)}.meta-v.bad{color:var(--bad)}
+.meta-sub{color:var(--ink3);font-size:10.5px}
+
+.split-work{display:grid;grid-template-columns:310px 1fr;min-height:0}
+.rail{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.rail-ctrl{padding:6px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:5px}
+.inp{background:var(--bg);color:var(--ink);border:1px solid var(--line2);padding:3px 7px;font-family:var(--mono);font-size:11px;border-radius:2px;outline:none;width:100%}
+.inp:focus{border-color:var(--accent)}
+.btn-row{display:flex;gap:2px;flex-wrap:wrap}
+.f-btn{background:transparent;border:1px solid var(--line);color:var(--ink2);padding:1px 6px;font-family:var(--mono);font-size:10.5px;border-radius:1px}
+.f-btn:hover{background:var(--hover);color:var(--ink)}
+.f-btn.active{background:var(--sel);color:var(--ink);border-color:var(--accent)}
+.rail-list{flex:1;overflow-y:auto;min-height:0}
+.rail-item{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;border-bottom:1px solid rgba(37,42,53,.6);cursor:pointer;font-family:var(--mono);font-size:11px}
+.rail-item:hover{background:var(--hover)}
+.rail-item.active{background:var(--sel);border-left:2px solid var(--accent);padding-left:6px}
+.rail-id{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rail-r{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.sq-row{display:inline-flex;gap:2px}
+.sq{width:7px;height:7px;display:inline-block}
+.sq.p{background:var(--ok)}.sq.f{background:var(--bad)}
+
+.detail-pane{overflow:auto;min-height:0;min-width:0;background:var(--bg);padding:10px 12px;display:flex;flex-direction:column;gap:10px}
+.matrix-work{overflow:auto;min-height:0;padding:10px 12px;display:flex;flex-direction:column;gap:10px}
+.box{background:var(--panel);border:1px solid var(--line)}
+.box-hdr{display:flex;align-items:center;justify-content:space-between;padding:5px 10px;background:var(--surface);border-bottom:1px solid var(--line);font-size:11.5px;font-weight:600;gap:8px;flex-wrap:wrap}
+.box-sub{font-family:var(--mono);font-size:10.5px;color:var(--ink3);font-weight:400}
+.box-body{padding:8px 10px;overflow-x:auto}
+.tbl{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:11px}
+.tbl th{text-align:left;background:var(--surface);color:var(--ink3);font-weight:500;padding:4px 8px;border-bottom:1px solid var(--line);font-size:10px;text-transform:uppercase;letter-spacing:.04em}
+.tbl td{padding:4px 8px;border-bottom:1px solid rgba(37,42,53,.55);vertical-align:top}
+.tbl tr:hover td{background:var(--hover)}
+
+.st-tag{font-family:var(--mono);font-size:10px;padding:1px 5px;border:1px solid;font-weight:600}
+.st-ok{color:var(--ok);border-color:rgba(98,184,143,.4);background:rgba(98,184,143,.09)}
+.st-bad{color:var(--bad);border-color:rgba(224,108,117,.45);background:rgba(224,108,117,.1)}
+.st-warn{color:var(--warn);border-color:rgba(209,154,102,.45);background:rgba(209,154,102,.09)}
+.st-info{color:var(--accent);border-color:rgba(76,139,245,.4);background:rgba(76,139,245,.08)}
+
+.code{background:#0d0f13;border:1px solid var(--line);padding:8px 10px;font-family:var(--mono);font-size:11px;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;color:var(--ink);margin:4px 0}
+[data-theme="light"] .code{background:#f7f9fc}
+.diff-add{color:var(--ok);background:rgba(98,184,143,.1);display:block;padding:0 4px}
+.diff-del{color:var(--bad);background:rgba(224,108,117,.1);display:block;padding:0 4px}
+.diff-eq{color:var(--ink2);display:block;padding:0 4px}
+.wf-bar{display:flex;align-items:center;gap:8px;margin:3px 0;font-family:var(--mono);font-size:10.5px}
+.wf-track{flex:1;height:10px;background:var(--bg);border:1px solid var(--line);position:relative}
+.wf-fill{height:100%;background:var(--accent)}
+.turn-box{border-left:2px solid var(--accent);padding:4px 0 6px 10px;margin:6px 0}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.hm-cell{cursor:pointer;text-align:center;font-weight:600}
+.hm-cell:hover{outline:1px solid var(--accent)}
+
+.statusbar{display:flex;align-items:center;justify-content:space-between;background:#0d0f13;border-top:1px solid var(--line);padding:0 10px;font-family:var(--mono);font-size:10.5px;color:var(--ink3);user-select:none}
+[data-theme="light"] .statusbar{background:#e9edf4}
+@media(max-width:960px){.split-work{grid-template-columns:1fr}.grid-2{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
-<header class="top">
-  <div class="brand">
-    <span>evalspec</span>
-    <span class="ver" id="mode-badge">__MODE__</span>
-    <span class="muted mono" id="suite-subtitle"></span>
-  </div>
-  <div class="bar">
-    <button type="button" class="btn" id="export-json">Export JSON</button>
-    <button type="button" class="btn" id="theme-btn">Theme</button>
-  </div>
-</header>
-<main class="wrap" id="app"></main>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand-row">
+      <span class="brand-title">evalspec</span>
+      <span class="mode-tag">__MODE__</span>
+      <span class="vsep"></span>
+      <span class="subtitle" id="suite-subtitle"></span>
+    </div>
+    <div class="toolbar">
+      <button type="button" class="tb-btn" id="btn-export-json">Export JSON</button>
+      <button type="button" class="tb-btn" id="btn-theme">Light / Dark</button>
+    </div>
+  </header>
+  <div class="meta-strip" id="meta-strip"></div>
+  <main id="workspace" style="min-height:0;display:flex;flex-direction:column"></main>
+  <footer class="statusbar">
+    <span id="status-left">evalspec workbench report</span>
+    <span id="status-right">offline HTML</span>
+  </footer>
+</div>
 <script>
 const MODE = "__MODE__";
 const DATA = __PAYLOAD_JSON__;
 const el = id => document.getElementById(id);
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const pct = n => `${(Number(n || 0) * 100).toFixed(1)}%`;
-const usd = n => `$${Number(n || 0).toFixed(5)}`;
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pct = n => (Number(n || 0) * 100).toFixed(1) + "%";
+const usd = n => "$" + Number(n || 0).toFixed(5);
 
-el("theme-btn").onclick = () => {
+el("btn-theme").onclick = () => {
   const cur = document.documentElement.getAttribute("data-theme");
   document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
 };
-el("export-json").onclick = () => {
+el("btn-export-json").onclick = () => {
   const a = document.createElement("a");
   const blob = new Blob([JSON.stringify(DATA, null, 2)], { type: "application/json" });
   a.href = URL.createObjectURL(blob);
-  a.download = `evalspec-${MODE}.json`;
+  a.download = "evalspec-" + MODE + ".json";
   a.click();
   URL.revokeObjectURL(a.href);
 };
 
-const ui = { filter: "all", tag: "all", query: "", expanded: new Set() };
+const ui = { filter: "all", tag: "all", query: "", selectedId: null, matrixCell: null };
 
-function renderRunChart(cases) {
+function metaCell(k, v, cls, sub) {
+  return '<div class="meta-cell"><span class="meta-k">' + esc(k) + '</span><span class="meta-v ' + (cls || "") + '">' + esc(v) + '</span>' + (sub ? '<span class="meta-sub">' + esc(sub) + '</span>' : '') + '</div>';
+}
+
+function lineDiffHtml(aStr, bStr) {
+  const a = String(aStr || "").split("\n");
+  const b = String(bStr || "").split("\n");
+  const n = a.length, m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const lines = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { lines.push('<span class="diff-eq">  ' + esc(a[i]) + '</span>'); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) { lines.push('<span class="diff-del">- ' + esc(a[i]) + '</span>'); i++; }
+    else { lines.push('<span class="diff-add">+ ' + esc(b[j]) + '</span>'); j++; }
+  }
+  while (i < n) { lines.push('<span class="diff-del">- ' + esc(a[i]) + '</span>'); i++; }
+  while (j < m) { lines.push('<span class="diff-add">+ ' + esc(b[j]) + '</span>'); j++; }
+  return '<div class="code">' + (lines.join("") || '<span class="diff-eq">(empty)</span>') + '</div>';
+}
+
+function renderTrialDetail(tr) {
+  const trace = Array.isArray(tr.trace) ? tr.trace : [];
+  const totalLat = Math.max(1, tr.latency_ms || 1);
+  let traceHtml = "";
+  if (trace.length > 1) {
+    traceHtml = '<div style="margin:6px 0">' + trace.map(st => {
+      const w = Math.max(4, Math.min(100, (Number(st.latency_ms || 0) / totalLat) * 100));
+      const tcalls = (st.tool_calls || []).map(tc => '<span class="st-tag st-info">' + esc(tc.name) + '(' + esc(JSON.stringify(tc.arguments || {})) + ')</span>').join(" ");
+      const tres = (st.tool_results || []).map(r => '<div class="code">tool:' + esc(r.name) + ' -> ' + esc(r.output) + '</div>').join("");
+      return '<div class="turn-box">'
+        + '<div class="wf-bar"><span style="color:var(--accent)">Turn ' + st.turn + '</span>'
+        + '<div class="wf-track"><div class="wf-fill" style="width:' + w.toFixed(1) + '%"></div></div>'
+        + '<span>' + Number(st.latency_ms || 0).toFixed(1) + 'ms · ' + ((st.prompt_tokens || 0) + (st.completion_tokens || 0) + (st.reasoning_tokens || 0)) + ' tok</span></div>'
+        + (tcalls ? '<div style="margin:4px 0;display:flex;gap:4px;flex-wrap:wrap">' + tcalls + '</div>' : '')
+        + tres
+        + (st.content ? '<div class="code">' + esc(st.content) + '</div>' : '')
+        + '</div>';
+    }).join("") + '</div>';
+  } else {
+    const tcalls = (tr.tool_calls || []).map(tc => '<span class="st-tag st-info">' + esc(tc.name) + '(' + esc(JSON.stringify(tc.arguments || {})) + ')</span>').join(" ");
+    traceHtml = (tcalls ? '<div style="margin:4px 0;display:flex;gap:4px;flex-wrap:wrap">' + tcalls + '</div>' : '')
+      + '<div class="code">' + esc(tr.output || tr.output_preview || "(empty)") + '</div>';
+  }
+  const aRows = (tr.assertions || []).map(a =>
+    '<tr><td>' + esc(a.grader) + '</td><td><span class="st-tag ' + (a.passed ? 'st-ok' : 'st-bad') + '">' + (a.passed ? 'PASS' : 'FAIL') + (a.score !== undefined ? ' ' + a.score : '') + '</span></td><td style="color:var(--ink2)">' + esc(a.detail) + '</td></tr>'
+  ).join("");
+  return '<div class="box" style="margin-bottom:8px"><div class="box-hdr">'
+    + '<span><span class="st-tag ' + (tr.passed ? 'st-ok' : 'st-bad') + '">TRIAL #' + tr.trial + ' ' + (tr.passed ? 'PASS' : 'FAIL') + '</span> '
+    + (tr.turns > 1 ? '<span class="st-tag st-info">' + tr.turns + ' turns</span> ' : '')
+    + (tr.cached ? '<span class="st-tag st-info">cached</span> ' : '')
+    + (tr.error ? '<span class="st-tag st-bad">error</span>' : '')
+    + '</span>'
+    + '<span class="box-sub">' + Number(tr.latency_ms || 0).toFixed(1) + 'ms · ' + tr.total_tokens + ' tok'
+    + (tr.reasoning_tokens ? ' (' + tr.reasoning_tokens + ' reason)' : '')
+    + ' · ' + usd(tr.cost_usd) + '</span></div>'
+    + '<div class="box-body">' + traceHtml
+    + '<table class="tbl"><thead><tr><th>Grader</th><th>Result</th><th>Detail</th></tr></thead><tbody>' + aRows + '</tbody></table>'
+    + '</div></div>';
+}
+
+function renderRunChartSvg(cases) {
   if (!cases.length) return "";
   const maxLat = Math.max(...cases.map(c => Number(c.avg_latency_ms || 0)), 1);
-  const W = 960, rowH = 26, padL = 230, padR = 120, H = cases.length * rowH + 22;
+  const W = 820, rowH = 21, padL = 200, padR = 110, H = cases.length * rowH + 10;
   const pw = W - padL - padR;
   const rows = cases.map((c, i) => {
-    const y = 10 + i * rowH;
-    const w = Math.max(4, (Number(c.avg_latency_ms || 0) / maxLat) * pw);
-    const col = c.passed ? "#34d399" : c.pass_at_k ? "#f59e0b" : "#f87171";
-    const lbl = c.id.length > 28 ? c.id.slice(0, 27) + "..." : c.id;
-    return `<text x="6" y="${y+15}" fill="var(--ink2)" font-family="var(--mono)" font-size="11">${esc(lbl)}</text>
-      <rect x="${padL}" y="${y+5}" width="${w.toFixed(1)}" height="14" rx="4" fill="${col}" fill-opacity="0.78"/>
-      <text x="${(padL+w+8).toFixed(1)}" y="${y+15}" fill="var(--ink3)" font-family="var(--mono)" font-size="10.5">${Number(c.avg_latency_ms||0).toFixed(1)}ms · ${pct(c.pass_rate)}</text>`;
+    const y = 5 + i * rowH;
+    const w = Math.max(3, (Number(c.avg_latency_ms || 0) / maxLat) * pw);
+    const col = c.passed ? "#62b88f" : c.pass_at_k ? "#d19a66" : "#e06c75";
+    const lbl = c.id.length > 26 ? c.id.slice(0, 25) + "~" : c.id;
+    return '<g data-pick="' + esc(c.id) + '" style="cursor:pointer">'
+      + '<text x="4" y="' + (y + 13) + '" fill="var(--ink2)" font-family="var(--mono)" font-size="10.5">' + esc(lbl) + '</text>'
+      + '<rect x="' + padL + '" y="' + (y + 4) + '" width="' + w.toFixed(1) + '" height="11" fill="' + col + '" fill-opacity="0.82"/>'
+      + '<text x="' + (padL + w + 6).toFixed(1) + '" y="' + (y + 13) + '" fill="var(--ink3)" font-family="var(--mono)" font-size="10">' + Number(c.avg_latency_ms || 0).toFixed(1) + 'ms · ' + pct(c.pass_rate) + '</text></g>';
   }).join("");
-  return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}">${rows}</svg>`;
+  return '<svg width="100%" viewBox="0 0 ' + W + ' ' + H + '">' + rows + '</svg>';
 }
 
-function renderTrialBlock(tr) {
-  const traceSteps = Array.isArray(tr.trace) && tr.trace.length > 1
-    ? `<div style="margin:6px 0"><div class="muted mono" style="margin-bottom:4px">Turn-by-turn trace</div>` +
-      tr.trace.map(st => `<div class="trace-step">
-        <div class="bar"><span class="pill purple">Turn ${st.turn}</span><span class="pill">${Number(st.latency_ms||0).toFixed(1)}ms</span><span class="pill">${(st.prompt_tokens||0)+(st.completion_tokens||0)} tok</span></div>
-        ${(st.tool_calls||[]).length ? `<div class="bar" style="margin-top:4px">${st.tool_calls.map(tc => `<span class="pill info">${esc(tc.name)}(${esc(JSON.stringify(tc.arguments||{}))})</span>`).join("")}</div>` : ""}
-        ${(st.tool_results||[]).map(trOut => `<div class="pre">tool:${esc(trOut.name)} -> ${esc(trOut.output)}</div>`).join("")}
-        ${st.content ? `<div class="pre">${esc(st.content)}</div>` : ""}
-      </div>`).join("") + `</div>`
-    : `<div class="pre">${esc(tr.output || tr.output_preview || "(empty)")}</div>`;
-
-  return `<div style="margin-bottom:10px">
-    <div class="bar" style="margin-bottom:6px">
-      <span class="pill ${tr.passed?"ok":"bad"}">Trial #${tr.trial} ${tr.passed?"PASS":"FAIL"}</span>
-      <span class="pill">${Number(tr.latency_ms||0).toFixed(1)}ms</span>
-      <span class="pill">${tr.total_tokens} tok</span>
-      ${tr.turns > 1 ? `<span class="pill purple">${tr.turns} turns</span>` : ""}
-      ${tr.cached ? `<span class="pill info">cached</span>` : ""}
-      ${tr.error ? `<span class="pill bad">error: ${esc(tr.error)}</span>` : ""}
-    </div>
-    ${(tr.tool_calls||[]).length ? `<div class="bar" style="margin-bottom:6px">${tr.tool_calls.map(tc => `<span class="pill info">${esc(tc.name)}(${esc(JSON.stringify(tc.arguments||{}))})</span>`).join("")}</div>` : ""}
-    ${traceSteps}
-    <table><thead><tr><th>GRADER</th><th>RESULT</th><th>DETAIL</th></tr></thead><tbody>
-      ${(tr.assertions||[]).map(a => `<tr><td class="mono">${esc(a.grader)}</td><td><span class="pill ${a.passed?"ok":"bad"}">${a.passed?"PASS":"FAIL"}${a.score!==undefined?` (${a.score})`:""}</span></td><td class="mono muted">${esc(a.detail)}</td></tr>`).join("")}
-    </tbody></table>
-  </div>`;
-}
-
-function mountRunShell() {
+function mountRun() {
   const r = DATA;
-  el("suite-subtitle").textContent = `${r.suite} · ${r.provider}/${r.model}`;
+  el("suite-subtitle").textContent = r.suite + " · " + r.provider + "/" + r.model;
+  const prCls = r.pass_rate >= 0.9 ? "ok" : r.pass_rate >= 0.6 ? "warn" : "bad";
+  el("meta-strip").innerHTML =
+    metaCell("PASS^" + r.trials_per_case, pct(r.pass_rate), prCls, r.passed_cases + "/" + r.total_cases)
+    + metaCell("MEAN TRIAL", pct(r.mean_trial_pass_rate ?? r.pass_rate), "", "pass@k " + pct(r.pass_at_k_rate))
+    + metaCell("P50 / P95", Number(r.p50_latency_ms || 0).toFixed(1) + "ms", "", "p95 " + Number(r.p95_latency_ms || 0).toFixed(1) + "ms")
+    + metaCell("TOKENS", String(r.total_tokens), "", (r.prompt_tokens || 0) + " in / " + (r.completion_tokens || 0) + " out")
+    + metaCell("COST", usd(r.total_cost_usd), "", r.judge_cost_usd ? "judge " + usd(r.judge_cost_usd) : "USD")
+    + metaCell("ERRORS", String(r.error_trials || 0), r.error_trials ? "bad" : "ok", (r.cached_trials || 0) + " cached");
+
   const allTags = ["all", ...new Set((r.cases || []).flatMap(c => c.tags || []))];
-  el("app").innerHTML = `
-    <section class="kpis">
-      <div class="kpi"><span class="k">Pass^${r.trials_per_case}</span><span class="v" style="color:${r.pass_rate>=0.9?"var(--ok)":r.pass_rate>=0.6?"var(--warn)":"var(--bad)"}">${pct(r.pass_rate)}</span><span class="s">${r.passed_cases}/${r.total_cases} cases</span></div>
-      <div class="kpi"><span class="k">Mean Trial</span><span class="v">${pct(r.mean_trial_pass_rate ?? r.pass_rate)}</span><span class="s">Pass@${r.trials_per_case}: ${pct(r.pass_at_k_rate)}</span></div>
-      <div class="kpi"><span class="k">Latency p50</span><span class="v">${Number(r.p50_latency_ms||0).toFixed(1)}ms</span><span class="s">p95 ${Number(r.p95_latency_ms||0).toFixed(1)}ms</span></div>
-      <div class="kpi"><span class="k">Total Tokens</span><span class="v">${r.total_tokens}</span><span class="s">${r.prompt_tokens||0} in / ${r.completion_tokens||0} out</span></div>
-      <div class="kpi"><span class="k">Est. Cost</span><span class="v">${usd(r.total_cost_usd)}</span><span class="s">USD${r.judge_cost_usd ? ` (judge ${usd(r.judge_cost_usd)})` : ""}</span></div>
-      <div class="kpi"><span class="k">Reliability</span><span class="v">${r.error_trials||0} err</span><span class="s">${r.cached_trials||0} cached trials</span></div>
-    </section>
+  if (!ui.selectedId && r.cases && r.cases.length) ui.selectedId = r.cases[0].id;
 
-    <section class="card">
-      <div class="card-head"><h3 class="card-title">Case Latency &amp; Reliability Profile</h3><span class="muted">Green = Pass^k · Amber = Flaky (Pass@k) · Red = Fail</span></div>
-      ${renderRunChart(r.cases || [])}
-    </section>
+  el("workspace").innerHTML =
+    '<div class="split-work" style="flex:1">'
+    + '<aside class="rail">'
+    + '<div class="rail-ctrl">'
+    + '<input class="inp" id="q-inp" placeholder="Filter case id..." value="' + esc(ui.query) + '"/>'
+    + '<div class="btn-row" id="f-bar">' + ["all", "pass", "fail", "flaky"].map(f => '<button type="button" class="f-btn' + (ui.filter === f ? ' active' : '') + '" data-f="' + f + '">' + f + '</button>').join("") + '</div>'
+    + (allTags.length > 1 ? '<div class="btn-row" id="t-bar">' + allTags.map(t => '<button type="button" class="f-btn' + (ui.tag === t ? ' active' : '') + '" data-t="' + esc(t) + '">' + (t === "all" ? "all tags" : "#" + esc(t)) + '</button>').join("") + '</div>' : '')
+    + '</div>'
+    + '<div class="rail-list" id="results-body"></div>'
+    + '</aside>'
+    + '<section class="detail-pane" id="detail-pane"></section>'
+    + '</div>';
 
-    <section class="card">
-      <div class="card-head">
-        <div class="bar" id="filter-bar">
-          <input class="search" id="q-inp" type="search" placeholder="Filter case id..." value="${esc(ui.query)}">
-          ${["all","pass","fail","flaky"].map(f => `<button type="button" class="btn ${ui.filter===f?"active":""}" data-f="${f}">${f}</button>`).join("")}
-        </div>
-        <div class="bar" id="tag-bar">
-          ${allTags.map(t => `<button type="button" class="btn ${ui.tag===t?"active":""}" data-t="${esc(t)}">${t==="all"?"all tags":"#"+esc(t)}</button>`).join("")}
-        </div>
-      </div>
-      <table><thead><tr><th>CASE</th><th>STATUS</th><th>TRIAL RATE</th><th>LATENCY</th><th>TOKENS / COST</th><th>TAGS</th></tr></thead><tbody id="results-body"></tbody></table>
-    </section>`;
-
-  el("q-inp").addEventListener("input", e => { ui.query = e.target.value; updateRunRows(); });
-  el("filter-bar").querySelectorAll("button[data-f]").forEach(b => b.onclick = () => {
+  el("q-inp").oninput = e => { ui.query = e.target.value; updateRunList(); };
+  el("f-bar").querySelectorAll("button").forEach(b => b.onclick = () => {
     ui.filter = b.dataset.f;
-    el("filter-bar").querySelectorAll("button[data-f]").forEach(x => x.classList.toggle("active", x.dataset.f === ui.filter));
-    updateRunRows();
+    el("f-bar").querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.f === ui.filter));
+    updateRunList();
   });
-  el("tag-bar").querySelectorAll("button[data-t]").forEach(b => b.onclick = () => {
+  const tb = el("t-bar");
+  if (tb) tb.querySelectorAll("button").forEach(b => b.onclick = () => {
     ui.tag = b.dataset.t;
-    el("tag-bar").querySelectorAll("button[data-t]").forEach(x => x.classList.toggle("active", x.dataset.t === ui.tag));
-    updateRunRows();
+    tb.querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.t === ui.tag));
+    updateRunList();
   });
-  updateRunRows();
+  el("status-left").textContent = r.suite + " · " + r.total_cases + " cases · " + r.trials_per_case + " trial(s)/case";
+  updateRunList();
 }
 
-function updateRunRows() {
+function updateRunList() {
   const r = DATA;
   const filtered = (r.cases || []).filter(c => {
     if (ui.filter === "pass" && !c.passed) return false;
@@ -193,60 +292,75 @@ function updateRunRows() {
     if (ui.query && !c.id.toLowerCase().includes(ui.query.toLowerCase())) return false;
     return true;
   });
+  if (filtered.length && !filtered.some(c => c.id === ui.selectedId)) ui.selectedId = filtered[0].id;
   const body = el("results-body");
   body.innerHTML = filtered.map(c => {
-    const open = ui.expanded.has(c.id);
-    const badge = c.passed ? `<span class="pill ok">PASS</span>` : c.pass_at_k ? `<span class="pill warn">FLAKY</span>` : `<span class="pill bad">FAIL</span>`;
-    return `<tr class="case-row" data-cid="${esc(c.id)}">
-      <td class="mono" style="font-weight:600">${open?"▾ ":"▸ "}${esc(c.id)}</td>
-      <td>${badge}</td>
-      <td class="mono">${pct(c.pass_rate)}</td>
-      <td class="mono">${Number(c.avg_latency_ms||0).toFixed(1)}ms</td>
-      <td class="mono muted">${c.total_tokens} tok · ${usd(c.total_cost_usd)}</td>
-      <td>${(c.tags||[]).map(t => `<span class="pill">${esc(t)}</span>`).join(" ")}</td>
-    </tr>` + (open ? `<tr><td colspan="6"><div class="drawer">${(c.trials||[]).map(renderTrialBlock).join("")}</div></td></tr>` : "");
-  }).join("");
-  body.querySelectorAll("tr.case-row").forEach(tr => tr.onclick = () => {
-    const id = tr.dataset.cid;
-    if (ui.expanded.has(id)) ui.expanded.delete(id); else ui.expanded.add(id);
-    updateRunRows();
+    const sqs = (c.trials || []).map(tr => '<span class="sq ' + (tr.passed ? 'p' : 'f') + '" title="Trial #' + tr.trial + '"></span>').join("");
+    return '<div class="rail-item' + (c.id === ui.selectedId ? ' active' : '') + '" data-cid="' + esc(c.id) + '">'
+      + '<span class="rail-id">' + esc(c.id) + '</span>'
+      + '<span class="rail-r"><span class="sq-row">' + sqs + '</span><span style="color:var(--ink3)">' + Number(c.avg_latency_ms || 0).toFixed(0) + 'ms</span></span>'
+      + '</div>';
+  }).join("") || '<div style="padding:10px;color:var(--ink3)">No matching cases</div>';
+  body.querySelectorAll(".rail-item").forEach(row => row.onclick = () => {
+    ui.selectedId = row.dataset.cid;
+    updateRunList();
+  });
+
+  const sel = (r.cases || []).find(c => c.id === ui.selectedId);
+  const dp = el("detail-pane");
+  const chartBox = '<div class="box"><div class="box-hdr"><span>Case Latency &amp; Reliability Profile</span><span class="box-sub">Click bar to inspect case</span></div><div class="box-body">' + renderRunChartSvg(r.cases || []) + '</div></div>';
+  if (!sel) {
+    dp.innerHTML = chartBox;
+    return;
+  }
+  const stCls = sel.passed ? "st-ok" : sel.pass_at_k ? "st-warn" : "st-bad";
+  const stTxt = sel.passed ? "PASS" : sel.pass_at_k ? "FLAKY" : "FAIL";
+  dp.innerHTML = chartBox
+    + '<div class="box"><div class="box-hdr"><span>' + esc(sel.id) + ' <span class="st-tag ' + stCls + '">' + stTxt + ' ' + pct(sel.pass_rate) + '</span> '
+    + (sel.tags || []).map(t => '<span class="st-tag st-info">#' + esc(t) + '</span>').join(" ") + '</span>'
+    + '<span class="box-sub">avg ' + Number(sel.avg_latency_ms || 0).toFixed(1) + 'ms · ' + sel.total_tokens + ' tok · ' + usd(sel.total_cost_usd) + '</span></div>'
+    + '<div class="box-body">' + (sel.trials || []).map(renderTrialDetail).join("") + '</div></div>';
+  dp.querySelectorAll("[data-pick]").forEach(g => g.onclick = () => {
+    ui.selectedId = g.dataset.pick;
+    updateRunList();
   });
 }
 
-function mountDiffShell() {
+function mountDiff() {
   const { diff } = DATA;
-  el("suite-subtitle").textContent = `${diff.suite} · ${diff.baseline_model} -> ${diff.candidate_model}`;
-  el("app").innerHTML = `
-    <section class="kpis">
-      <div class="kpi"><span class="k">Pass Delta</span><span class="v" style="color:${diff.pass_rate_delta<0?"var(--bad)":diff.pass_rate_delta>0?"var(--ok)":"var(--ink)"}">${diff.pass_rate_delta>=0?"+":""}${pct(diff.pass_rate_delta)}</span><span class="s">${pct(diff.baseline_pass_rate)} -> ${pct(diff.candidate_pass_rate)}</span></div>
-      <div class="kpi"><span class="k">Regressions</span><span class="v" style="color:${diff.regressions.length?"var(--bad)":"var(--ok)"}">${diff.regressions.length}</span><span class="s">${(diff.partial_regressions||[]).length} partial</span></div>
-      <div class="kpi"><span class="k">Improvements</span><span class="v" style="color:var(--ok)">${diff.improvements.length}</span><span class="s">${(diff.partial_improvements||[]).length} partial</span></div>
-      <div class="kpi"><span class="k">p50 Latency Δ</span><span class="v">${diff.p50_latency_delta_ms>=0?"+":""}${Number(diff.p50_latency_delta_ms||0).toFixed(1)}ms</span><span class="s">p=${Number(diff.mcnemar_p_value ?? 1).toFixed(4)}</span></div>
-      <div class="kpi"><span class="k">Token Δ</span><span class="v">${diff.total_tokens_delta>=0?"+":""}${diff.total_tokens_delta}</span><span class="s">cost ${diff.total_cost_delta_usd>=0?"+":""}${usd(diff.total_cost_delta_usd)}</span></div>
-      <div class="kpi"><span class="k">Suite Churn</span><span class="v">+${(diff.added_cases||[]).length} / -${(diff.removed_cases||[]).length}</span><span class="s">added / removed</span></div>
-    </section>
+  el("suite-subtitle").textContent = diff.suite + " · " + diff.baseline_model + " -> " + diff.candidate_model;
+  const ciTxt = "[" + (Number(diff.bootstrap_ci_low || 0) * 100).toFixed(1) + "%, " + (Number(diff.bootstrap_ci_high || 0) * 100).toFixed(1) + "%]";
+  el("meta-strip").innerHTML =
+    metaCell("PASS DELTA", (diff.pass_rate_delta >= 0 ? "+" : "") + pct(diff.pass_rate_delta), diff.pass_rate_delta < 0 ? "bad" : diff.pass_rate_delta > 0 ? "ok" : "", pct(diff.baseline_pass_rate) + " -> " + pct(diff.candidate_pass_rate))
+    + metaCell("REGRESSIONS", String(diff.regressions.length), diff.regressions.length ? "bad" : "ok", (diff.partial_regressions || []).length + " partial")
+    + metaCell("IMPROVEMENTS", String(diff.improvements.length), "ok", (diff.partial_improvements || []).length + " partial")
+    + metaCell("BOOT 95% CI", ciTxt, "", "p=" + Number(diff.bootstrap_p_value ?? 1).toFixed(4) + " / mc=" + Number(diff.mcnemar_p_value ?? 1).toFixed(4))
+    + metaCell("LATENCY Δ", (diff.p50_latency_delta_ms >= 0 ? "+" : "") + Number(diff.p50_latency_delta_ms || 0).toFixed(1) + "ms", "", "p95 " + (Number(diff.p95_latency_delta_ms || 0) >= 0 ? "+" : "") + Number(diff.p95_latency_delta_ms || 0).toFixed(1) + "ms")
+    + metaCell("TOKENS / COST", (diff.total_tokens_delta >= 0 ? "+" : "") + diff.total_tokens_delta, "", (diff.total_cost_delta_usd >= 0 ? "+" : "") + usd(diff.total_cost_delta_usd));
 
-    <section class="card">
-      <div class="card-head">
-        <div class="bar" id="filter-bar">
-          <input class="search" id="q-inp" type="search" placeholder="Filter case id..." value="${esc(ui.query)}">
-          ${["all","regressions","improvements","changed"].map(f => `<button type="button" class="btn ${ui.filter===f?"active":""}" data-f="${f}">${f}</button>`).join("")}
-        </div>
-        <span class="muted">Click any case row for full multi-trial side-by-side comparison</span>
-      </div>
-      <table><thead><tr><th>CASE</th><th>STATUS</th><th>BASE RATE</th><th>CAND RATE</th><th>Δ LATENCY</th><th>Δ TOKENS</th></tr></thead><tbody id="results-body"></tbody></table>
-    </section>`;
+  if (!ui.selectedId && diff.case_deltas && diff.case_deltas.length) ui.selectedId = diff.case_deltas[0].id;
+  el("workspace").innerHTML =
+    '<div class="split-work" style="flex:1">'
+    + '<aside class="rail">'
+    + '<div class="rail-ctrl">'
+    + '<input class="inp" id="q-inp" placeholder="Filter case id..." value="' + esc(ui.query) + '"/>'
+    + '<div class="btn-row" id="f-bar">' + ["all", "regressions", "improvements", "changed"].map(f => '<button type="button" class="f-btn' + (ui.filter === f ? ' active' : '') + '" data-f="' + f + '">' + f + '</button>').join("") + '</div>'
+    + '</div>'
+    + '<div class="rail-list" id="results-body"></div>'
+    + '</aside>'
+    + '<section class="detail-pane" id="detail-pane"></section>'
+    + '</div>';
 
-  el("q-inp").addEventListener("input", e => { ui.query = e.target.value; updateDiffRows(); });
-  el("filter-bar").querySelectorAll("button[data-f]").forEach(b => b.onclick = () => {
+  el("q-inp").oninput = e => { ui.query = e.target.value; updateDiffList(); };
+  el("f-bar").querySelectorAll("button").forEach(b => b.onclick = () => {
     ui.filter = b.dataset.f;
-    el("filter-bar").querySelectorAll("button[data-f]").forEach(x => x.classList.toggle("active", x.dataset.f === ui.filter));
-    updateDiffRows();
+    el("f-bar").querySelectorAll("button").forEach(x => x.classList.toggle("active", x.dataset.f === ui.filter));
+    updateDiffList();
   });
-  updateDiffRows();
+  updateDiffList();
 }
 
-function updateDiffRows() {
+function updateDiffList() {
   const { baseline, candidate, diff } = DATA;
   const bMap = Object.fromEntries((baseline.cases || []).map(c => [c.id, c]));
   const cMap = Object.fromEntries((candidate.cases || []).map(c => [c.id, c]));
@@ -257,95 +371,126 @@ function updateDiffRows() {
     if (ui.query && !d.id.toLowerCase().includes(ui.query.toLowerCase())) return false;
     return true;
   });
-  const badgeOf = st => {
-    if (st === "regression") return `<span class="pill bad">REGRESSION</span>`;
-    if (st === "partial_regression") return `<span class="pill warn">PARTIAL REG</span>`;
-    if (st === "improvement" || st === "partial_improvement") return `<span class="pill ok">${esc(st.toUpperCase())}</span>`;
-    if (st === "added") return `<span class="pill info">ADDED</span>`;
-    if (st === "removed") return `<span class="pill purple">REMOVED</span>`;
-    return `<span class="pill">${esc(st)}</span>`;
-  };
-  const renderSide = (label, caseObj) => {
-    if (!caseObj) return `<div><div class="muted mono">${esc(label)}</div><div class="pre">(absent)</div></div>`;
-    const trials = caseObj.trials || [];
-    if (!trials.length) return `<div><div class="muted mono">${esc(label)}</div><div class="pre">(no trials)</div></div>`;
-    return `<div><div class="muted mono" style="margin-bottom:6px">${esc(label)} (${trials.length} trial${trials.length===1?"":"s"})</div>${trials.map(renderTrialBlock).join("")}</div>`;
+  if (deltas.length && !deltas.some(d => d.id === ui.selectedId)) ui.selectedId = deltas[0].id;
+  const tagOf = st => {
+    if (st === "regression") return '<span class="st-tag st-bad">REG</span>';
+    if (st === "partial_regression") return '<span class="st-tag st-warn">P-REG</span>';
+    if (st === "improvement" || st === "partial_improvement") return '<span class="st-tag st-ok">IMP</span>';
+    if (st === "added") return '<span class="st-tag st-info">ADD</span>';
+    if (st === "removed") return '<span class="st-tag st-warn">REM</span>';
+    return '<span class="box-sub">eq</span>';
   };
   const body = el("results-body");
-  body.innerHTML = deltas.map(d => {
-    const open = ui.expanded.has(d.id);
-    const bc = bMap[d.id], cc = cMap[d.id];
-    return `<tr class="case-row" data-cid="${esc(d.id)}">
-      <td class="mono" style="font-weight:600">${open?"▾ ":"▸ "}${esc(d.id)}</td>
-      <td>${badgeOf(d.status)}</td>
-      <td class="mono">${d.baseline_pass_rate===null?"-":pct(d.baseline_pass_rate)}</td>
-      <td class="mono">${d.candidate_pass_rate===null?"-":pct(d.candidate_pass_rate)}</td>
-      <td class="mono">${d.latency_delta_ms>=0?"+":""}${Number(d.latency_delta_ms||0).toFixed(1)}ms</td>
-      <td class="mono">${d.tokens_delta>=0?"+":""}${d.tokens_delta}</td>
-    </tr>` + (open ? `<tr><td colspan="6"><div class="drawer split">
-      ${renderSide(`Baseline (${diff.baseline_model})`, bc)}
-      ${renderSide(`Candidate (${diff.candidate_model})`, cc)}
-    </div></td></tr>` : "");
-  }).join("");
-  body.querySelectorAll("tr.case-row").forEach(tr => tr.onclick = () => {
-    const id = tr.dataset.cid;
-    if (ui.expanded.has(id)) ui.expanded.delete(id); else ui.expanded.add(id);
-    updateDiffRows();
+  body.innerHTML = deltas.map(d =>
+    '<div class="rail-item' + (d.id === ui.selectedId ? ' active' : '') + '" data-cid="' + esc(d.id) + '">'
+    + '<span class="rail-id">' + esc(d.id) + '</span>'
+    + '<span class="rail-r">' + tagOf(d.status) + '</span>'
+    + '</div>'
+  ).join("") || '<div style="padding:10px;color:var(--ink3)">No matching cases</div>';
+  body.querySelectorAll(".rail-item").forEach(row => row.onclick = () => {
+    ui.selectedId = row.dataset.cid;
+    updateDiffList();
   });
+
+  const sel = (diff.case_deltas || []).find(d => d.id === ui.selectedId);
+  const dp = el("detail-pane");
+  const grKeys = Object.keys(diff.grader_regressions || {});
+  const attrBox = grKeys.length
+    ? '<div class="box"><div class="box-hdr"><span>Per-Grader Regression Attribution</span></div><div class="box-body" style="display:flex;gap:6px;flex-wrap:wrap">'
+      + grKeys.map(g => '<span class="st-tag st-bad">' + esc(g) + ': ' + diff.grader_regressions[g] + '</span>').join("")
+      + '</div></div>'
+    : "";
+  if (!sel) {
+    dp.innerHTML = attrBox + '<div class="box"><div class="box-body">Select a case to compare baseline vs candidate outputs.</div></div>';
+    return;
+  }
+  const bc = bMap[sel.id], cc = cMap[sel.id];
+  const bOut = bc && bc.trials && bc.trials[0] ? (bc.trials[0].output || bc.trials[0].output_preview || "") : "";
+  const cOut = cc && cc.trials && cc.trials[0] ? (cc.trials[0].output || cc.trials[0].output_preview || "") : "";
+  const bTools = bc && bc.trials && bc.trials[0] ? (bc.trials[0].tool_calls || []).map(t => t.name + "(" + JSON.stringify(t.arguments || {}) + ")").join("\n") : "";
+  const cTools = cc && cc.trials && cc.trials[0] ? (cc.trials[0].tool_calls || []).map(t => t.name + "(" + JSON.stringify(t.arguments || {}) + ")").join("\n") : "";
+  dp.innerHTML = attrBox
+    + '<div class="box"><div class="box-hdr"><span>' + esc(sel.id) + ' · ' + esc(sel.status.toUpperCase()) + '</span>'
+    + '<span class="box-sub">rate ' + (sel.baseline_pass_rate === null ? '-' : pct(sel.baseline_pass_rate)) + ' -> ' + (sel.candidate_pass_rate === null ? '-' : pct(sel.candidate_pass_rate))
+    + ' · lat ' + (sel.latency_delta_ms >= 0 ? '+' : '') + Number(sel.latency_delta_ms || 0).toFixed(1) + 'ms · tok ' + (sel.tokens_delta >= 0 ? '+' : '') + sel.tokens_delta + '</span></div>'
+    + '<div class="box-body">'
+    + '<div class="box-sub" style="margin-bottom:4px">Inline Output Diff (Trial #1)</div>' + lineDiffHtml(bOut, cOut)
+    + ((bTools || cTools) ? '<div class="box-sub" style="margin:8px 0 4px">Tool Call Trajectory Diff</div>' + lineDiffHtml(bTools, cTools) : '')
+    + '</div></div>'
+    + '<div class="grid-2">'
+    + '<div class="box"><div class="box-hdr"><span>Baseline (' + esc(diff.baseline_model) + ')</span></div><div class="box-body">' + (bc ? (bc.trials || []).map(renderTrialDetail).join("") : '(absent)') + '</div></div>'
+    + '<div class="box"><div class="box-hdr"><span>Candidate (' + esc(diff.candidate_model) + ')</span></div><div class="box-body">' + (cc ? (cc.trials || []).map(renderTrialDetail).join("") : '(absent)') + '</div></div>'
+    + '</div>';
 }
 
-function renderMatrix() {
+function mountMatrix() {
   const m = DATA;
   const entries = m.entries || [];
-  el("suite-subtitle").textContent = `${m.suite} · ${entries.length} targets`;
+  el("suite-subtitle").textContent = m.suite + " · " + entries.length + " target(s)";
+  const best = entries.slice().sort((a, b) => (b.result.pass_rate - a.result.pass_rate) || (a.result.total_cost_usd - b.result.total_cost_usd))[0];
+  el("meta-strip").innerHTML =
+    metaCell("TARGETS", String(entries.length), "", "trials=" + m.trials_per_case)
+    + (best ? metaCell("TOP TARGET", best.label, "ok", pct(best.result.pass_rate) + " · " + usd(best.result.total_cost_usd)) : "");
+
   const maxCost = Math.max(...entries.map(e => Number(e.result.total_cost_usd || 0)), 0.00001);
-  const W = 900, H = 260, padL = 64, padR = 40, padT = 20, padB = 38;
+  const W = 880, H = 220, padL = 56, padR = 190, padT = 18, padB = 30;
   const pw = W - padL - padR, ph = H - padT - padB;
+  const placed = [];
+  const palette = ["#62b88f", "#4c8bf5", "#b48ead", "#d19a66", "#e06c75"];
   const dots = entries.map((e, idx) => {
     const r = e.result;
     const x = padL + (Number(r.total_cost_usd || 0) / maxCost) * pw;
     const y = padT + (1 - Number(r.pass_rate || 0)) * ph;
-    const col = ["#34d399","#60a5fa","#a78bfa","#f59e0b","#f87171"][idx % 5];
-    return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="${col}"/>
-      <text x="${(x+9).toFixed(1)}" y="${(y+4).toFixed(1)}" fill="var(--ink2)" font-family="var(--mono)" font-size="11">${esc(e.label)} (${pct(r.pass_rate)})</text>`;
+    let ly = y + 4;
+    while (placed.some(py => Math.abs(py - ly) < 14)) ly += 14;
+    placed.push(ly);
+    const col = palette[idx % palette.length];
+    return '<line x1="' + x.toFixed(1) + '" y1="' + y.toFixed(1) + '" x2="' + (x + 10).toFixed(1) + '" y2="' + (ly - 3).toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.5"/>'
+      + '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="4.5" fill="' + col + '"/>'
+      + '<text x="' + (x + 12).toFixed(1) + '" y="' + ly.toFixed(1) + '" fill="var(--ink)" font-family="var(--mono)" font-size="10.5">' + esc(e.label) + ' (' + pct(r.pass_rate) + ')</text>';
   }).join("");
+
   const caseIds = [...new Set(entries.flatMap(e => (e.result.cases || []).map(c => c.id)))];
-  el("app").innerHTML = `
-    <section class="card">
-      <div class="card-head"><h3 class="card-title">Cost vs. Pass^${m.trials_per_case} Pareto Plot</h3><span class="muted">Top-left = highest accuracy at lowest cost</span></div>
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}">
-        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H-padB}" stroke="var(--bd-h)"/>
-        <line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="var(--bd-h)"/>
-        <text x="8" y="${padT+8}" fill="var(--ink3)" font-family="var(--mono)" font-size="10">100%</text>
-        <text x="16" y="${H-padB}" fill="var(--ink3)" font-family="var(--mono)" font-size="10">0%</text>
-        <text x="${W-padR-70}" y="${H-10}" fill="var(--ink3)" font-family="var(--mono)" font-size="10">Cost (USD)</text>
-        ${dots}
-      </svg>
-    </section>
-    <section class="card">
-      <div class="card-head"><h3 class="card-title">Target Leaderboard</h3></div>
-      <table><thead><tr><th>TARGET</th><th>PASS^${m.trials_per_case}</th><th>MEAN TRIAL</th><th>P50</th><th>TOKENS</th><th>COST</th></tr></thead><tbody>
-        ${entries.map(e => {
-          const r = e.result;
-          return `<tr><td class="mono" style="font-weight:600">${esc(e.label)}</td><td class="mono">${pct(r.pass_rate)} (${r.passed_cases}/${r.total_cases})</td><td class="mono">${pct(r.mean_trial_pass_rate)}</td><td class="mono">${Number(r.p50_latency_ms||0).toFixed(1)}ms</td><td class="mono">${r.total_tokens}</td><td class="mono">${usd(r.total_cost_usd)}</td></tr>`;
-        }).join("")}
-      </tbody></table>
-    </section>
-    <section class="card">
-      <div class="card-head"><h3 class="card-title">Per-Case Comparison</h3></div>
-      <table><thead><tr><th>CASE</th>${entries.map(e => `<th>${esc(e.label)}</th>`).join("")}</tr></thead><tbody>
-        ${caseIds.map(cid => `<tr><td class="mono">${esc(cid)}</td>${entries.map(e => {
-          const c = (e.result.cases || []).find(x => x.id === cid);
-          if (!c) return `<td class="muted">-</td>`;
-          return `<td><span class="pill ${c.passed?"ok":c.pass_at_k?"warn":"bad"}">${pct(c.pass_rate)}</span></td>`;
-        }).join("")}</tr>`).join("")}
-      </tbody></table>
-    </section>`;
+  el("workspace").innerHTML =
+    '<div class="matrix-work">'
+    + '<div class="box"><div class="box-hdr"><span>Cost vs. Pass^' + m.trials_per_case + ' Pareto Plot</span><span class="box-sub">Top-left = highest pass rate at lowest cost</span></div>'
+    + '<div class="box-body"><svg width="100%" viewBox="0 0 ' + W + ' ' + H + '">'
+    + '<rect x="' + padL + '" y="' + padT + '" width="' + pw + '" height="' + ph + '" fill="#0d0f13" stroke="#252a35"/>'
+    + '<text x="8" y="' + (padT + 8) + '" fill="#636d80" font-family="var(--mono)" font-size="10">100%</text>'
+    + '<text x="16" y="' + (H - padB) + '" fill="#636d80" font-family="var(--mono)" font-size="10">0%</text>'
+    + '<text x="' + (padL + pw - 60) + '" y="' + (H - 8) + '" fill="#636d80" font-family="var(--mono)" font-size="10">Cost (USD)</text>'
+    + dots + '</svg></div></div>'
+    + '<div class="box"><div class="box-hdr"><span>Target Leaderboard</span></div><div class="box-body" style="padding:0"><table class="tbl"><thead><tr><th>Target</th><th>Pass^' + m.trials_per_case + '</th><th>Mean Trial</th><th>p50</th><th>p95</th><th>Tokens</th><th>Cost</th></tr></thead><tbody>'
+    + entries.map(e => {
+      const r = e.result;
+      return '<tr><td><b>' + esc(e.label) + '</b></td><td>' + pct(r.pass_rate) + ' (' + r.passed_cases + '/' + r.total_cases + ')</td><td>' + pct(r.mean_trial_pass_rate) + '</td><td>' + Number(r.p50_latency_ms || 0).toFixed(1) + 'ms</td><td>' + Number(r.p95_latency_ms || 0).toFixed(1) + 'ms</td><td>' + r.total_tokens + '</td><td>' + usd(r.total_cost_usd) + '</td></tr>';
+    }).join("")
+    + '</tbody></table></div></div>'
+    + '<div class="box"><div class="box-hdr"><span>Per-Case Heatmap</span><span class="box-sub">Click any cell to inspect trial trace</span></div><div class="box-body" style="padding:0"><table class="tbl"><thead><tr><th>Case</th>'
+    + entries.map(e => '<th>' + esc(e.label) + '</th>').join("") + '</tr></thead><tbody>'
+    + caseIds.map(cid => '<tr><td>' + esc(cid) + '</td>' + entries.map((e, eIdx) => {
+      const c = (e.result.cases || []).find(x => x.id === cid);
+      if (!c) return '<td style="color:var(--ink3)">-</td>';
+      const bg = c.passed ? "rgba(98,184,143,.18)" : c.pass_at_k ? "rgba(209,154,102,.18)" : "rgba(224,108,117,.18)";
+      const col = c.passed ? "var(--ok)" : c.pass_at_k ? "var(--warn)" : "var(--bad)";
+      return '<td class="hm-cell" data-eidx="' + eIdx + '" data-cid="' + esc(cid) + '" style="background:' + bg + ';color:' + col + '">' + pct(c.pass_rate) + '</td>';
+    }).join("") + '</tr>').join("")
+    + '</tbody></table></div></div>'
+    + '<div id="matrix-detail"></div>'
+    + '</div>';
+
+  el("workspace").querySelectorAll(".hm-cell").forEach(cell => cell.onclick = () => {
+    const e = entries[Number(cell.dataset.eidx)];
+    const c = (e.result.cases || []).find(x => x.id === cell.dataset.cid);
+    if (!c) return;
+    el("matrix-detail").innerHTML = '<div class="box"><div class="box-hdr"><span>' + esc(e.label) + ' / ' + esc(c.id) + '</span><span class="box-sub">' + pct(c.pass_rate) + '</span></div><div class="box-body">' + (c.trials || []).map(renderTrialDetail).join("") + '</div></div>';
+    el("matrix-detail").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
 }
 
-if (MODE === "diff") mountDiffShell();
-else if (MODE === "matrix") renderMatrix();
-else mountRunShell();
+if (MODE === "diff") mountDiff();
+else if (MODE === "matrix") mountMatrix();
+else mountRun();
 </script>
 </body>
 </html>
