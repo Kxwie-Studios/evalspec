@@ -26,8 +26,9 @@ from .providers import (
 )
 from .report import format_junit_xml, format_sarif
 from .runner import load_suite, run_matrix, run_suite, validate_suite
+from .tools import LiveToolRuntime, McpStdioClient
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 __all__ = [
     "__version__",
@@ -39,8 +40,10 @@ __all__ = [
     "EvalCase",
     "EvalSuite",
     "GeminiProvider",
+    "LiveToolRuntime",
     "MatrixEntry",
     "MatrixResult",
+    "McpStdioClient",
     "MockProvider",
     "OllamaProvider",
     "OpenAICompatProvider",

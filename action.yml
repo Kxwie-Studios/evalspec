@@ -1,0 +1,108 @@
+name: "EvalSpec Gate"
+description: "Run deterministic LLM and agent evaluation suites with zero external dependencies"
+author: "Lukas Seidl"
+branding:
+  icon: "check-circle"
+  color: "green"
+
+inputs:
+  suite:
+    description: "Path to the evaluation suite JSON or TOML file"
+    required: true
+  provider:
+    description: "Provider adapter (mock, replay, openai, openai-responses, anthropic, gemini, ollama)"
+    required: false
+    default: "mock"
+  model:
+    description: "Model identifier"
+    required: false
+    default: ""
+  cassette:
+    description: "Optional cassette JSON path for --provider replay"
+    required: false
+    default: ""
+  trials:
+    description: "Trials per case"
+    required: false
+    default: "1"
+  min-pass-rate:
+    description: "Minimum required pass rate (0.0 to 1.0)"
+    required: false
+    default: "1.0"
+  fail-on-error:
+    description: "Fail the workflow if any trial hits a provider error"
+    required: false
+    default: "true"
+  stream:
+    description: "Enable SSE streaming to record TTFT and tokens/sec"
+    required: false
+    default: "false"
+  out-json:
+    description: "Output JSON report path"
+    required: false
+    default: "evalspec-results.json"
+  out-html:
+    description: "Output standalone HTML report path"
+    required: false
+    default: "evalspec-report.html"
+  out-junit:
+    description: "Optional JUnit XML report path"
+    required: false
+    default: ""
+  extra-args:
+    description: "Additional CLI flags forwarded to evalspec run"
+    required: false
+    default: ""
+
+outputs:
+  pass-rate:
+    description: "Suite pass rate from JSON report"
+    value: ${{ steps.run-evalspec.outputs.pass_rate }}
+  json-path:
+    description: "Path to generated JSON report"
+    value: ${{ inputs.out-json }}
+  html-path:
+    description: "Path to generated HTML report"
+    value: ${{ inputs.out-html }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run evalspec
+      id: run-evalspec
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        CMD=(python3 -m evalspec run "${{ inputs.suite }}" --provider "${{ inputs.provider }}" --trials "${{ inputs.trials }}" --out "${{ inputs.out-json }}" --html "${{ inputs.out-html }}" --github-summary)
+        if [ -n "${{ inputs.model }}" ]; then
+          CMD+=(--model "${{ inputs.model }}")
+        fi
+        if [ -n "${{ inputs.cassette }}" ]; then
+          CMD+=(--cassette "${{ inputs.cassette }}")
+        fi
+        if [ -n "${{ inputs.min-pass-rate }}" ]; then
+          CMD+=(--min-pass-rate "${{ inputs.min-pass-rate }}")
+        fi
+        if [ "${{ inputs.fail-on-error }}" = "true" ]; then
+          CMD+=(--fail-on-error)
+        fi
+        if [ "${{ inputs.stream }}" = "true" ]; then
+          CMD+=(--stream)
+        fi
+        if [ -n "${{ inputs.out-junit }}" ]; then
+          CMD+=(--junit "${{ inputs.out-junit }}")
+        fi
+        if [ -n "${{ inputs.extra-args }}" ]; then
+          # shellcheck disable=SC2206
+          EXTRA=(${{ inputs.extra-args }})
+          CMD+=("${EXTRA[@]}")
+        fi
+        STATUS=0
+        "${CMD[@]}" || STATUS=$?
+        if [ -f "${{ inputs.out-json }}" ]; then
+          RATE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pass_rate"])' "${{ inputs.out-json }}")
+          echo "pass_rate=$RATE" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$STATUS"

@@ -16,6 +16,7 @@ KNOWN_GRADERS = {
     "json_path",
     "tool_calls",
     "max_latency_ms",
+    "max_ttft_ms",
     "max_tokens",
     "max_cost_usd",
     "max_turns",
@@ -195,6 +196,153 @@ def _validate_schema_node(val: Any, schema: dict[str, Any], path: str = "$") -> 
     return None
 
 
+def _invoke_judge_once(
+    judge_provider: Any,
+    judge_prompt: str,
+    judge_sys: str,
+    case: EvalCase | None,
+    mock_resp: dict[str, Any] | None,
+    trial_idx: int,
+    cache: ResponseCache | None,
+) -> tuple[ProviderResponse | None, str | None]:
+    judge_case = EvalCase(
+        id=f"judge:{case.id if case else 'inline'}",
+        prompt=judge_prompt,
+        assertions=[],
+        mock_response=mock_resp,
+        response_format={"type": "json_object"},
+    )
+    cache_key: str | None = None
+    jresp: ProviderResponse | None = None
+    if cache is not None:
+        cache_key = make_cache_key(
+            provider=f"judge:{judge_provider.name}",
+            model=judge_provider.model,
+            temperature=getattr(judge_provider, "temperature", None),
+            system_prompt=judge_sys,
+            messages=[{"role": "user", "content": judge_prompt}],
+            tools=[],
+            trial=trial_idx,
+            base_url=getattr(judge_provider, "base_url", ""),
+        )
+        jresp = cache.get(cache_key)
+
+    if jresp is None:
+        try:
+            jresp = judge_provider.complete(judge_case, judge_sys)
+        except Exception as err:
+            return None, f"judge provider failed: {err}"
+        if cache is not None and cache_key is not None:
+            cache.put(cache_key, f"judge:{judge_provider.name}", jresp)
+    return jresp, None
+
+
+def _grade_llm_judge_pairwise(
+    spec: dict[str, Any],
+    response: ProviderResponse,
+    judge_provider: Any,
+    case: EvalCase | None,
+    cache: ResponseCache | None = None,
+) -> AssertionResult:
+    rubric = str(spec.get("rubric", "")).strip()
+    reference = str(spec.get("reference", spec.get("baseline", "")))
+    swap_order = bool(spec.get("swap_order", True))
+    samples = max(1, int(spec.get("samples", 1)))
+    min_score = float(spec.get("min_score", 0.5))
+    prompt_text = case.prompt if case is not None else ""
+    judge_sys = "You are a strict pairwise evaluation judge. Respond with valid JSON only."
+
+    orderings = [("candidate_first", response.content, reference)]
+    if swap_order:
+        orderings.append(("reference_first", reference, response.content))
+
+    mock_raw = spec.get("mock_judge_response")
+    mock_list = mock_raw if isinstance(mock_raw, list) else None
+    total_tokens = 0
+    total_cost = 0.0
+    points = 0.0
+    votes = 0
+    reasons: list[str] = []
+    call_idx = 0
+
+    for s_idx in range(samples):
+        for order_tag, text_a, text_b in orderings:
+            call_idx += 1
+            judge_prompt = (
+                "Compare Response A and Response B strictly against the rubric.\n"
+                'Return JSON only: {"winner": "A"|"B"|"tie", "reason": "short explanation"}.\n\n'
+                f"User prompt:\n{prompt_text}\n\n"
+                f"Rubric:\n{rubric}\n\n"
+                f"Response A:\n{text_a}\n\n"
+                f"Response B:\n{text_b}"
+            )
+            mock_for_call = (
+                mock_list[min(call_idx - 1, len(mock_list) - 1)]
+                if mock_list
+                else (mock_raw if isinstance(mock_raw, dict) else None)
+            )
+            jresp, err = _invoke_judge_once(
+                judge_provider,
+                judge_prompt,
+                judge_sys,
+                case,
+                mock_for_call,
+                s_idx + 1,
+                cache,
+            )
+            if err or jresp is None:
+                return AssertionResult(
+                    "llm_judge",
+                    False,
+                    err or "judge failed",
+                    judge_tokens=total_tokens,
+                    judge_cost_usd=total_cost,
+                )
+            total_tokens += jresp.prompt_tokens + jresp.completion_tokens
+            total_cost += jresp.cost_usd
+            ok_json, parsed = extract_json(jresp.content)
+            if not ok_json or not isinstance(parsed, dict):
+                return AssertionResult(
+                    "llm_judge",
+                    False,
+                    "pairwise judge output is not valid JSON object",
+                    judge_tokens=total_tokens,
+                    judge_cost_usd=total_cost,
+                )
+            winner = str(parsed.get("winner", "")).strip().upper()
+            if winner not in ("A", "B", "TIE"):
+                return AssertionResult(
+                    "llm_judge",
+                    False,
+                    f"pairwise judge JSON missing valid 'winner' (got {winner!r})",
+                    judge_tokens=total_tokens,
+                    judge_cost_usd=total_cost,
+                )
+            cand_label = "A" if order_tag == "candidate_first" else "B"
+            if winner == cand_label:
+                points += 1.0
+                verdict = "win"
+            elif winner == "TIE":
+                points += 0.5
+                verdict = "tie"
+            else:
+                verdict = "loss"
+            votes += 1
+            r = str(parsed.get("reason", "")).strip()
+            reasons.append(f"{order_tag}={verdict}" + (f"({r})" if r else ""))
+
+    win_rate = points / max(1, votes)
+    passed = win_rate >= min_score
+    return AssertionResult(
+        "llm_judge",
+        passed,
+        f"pairwise win_rate={win_rate:.2f} (min {min_score:.2f}, n={votes}): " + "; ".join(reasons[:4]),
+        score=win_rate,
+        judge_tokens=total_tokens,
+        judge_cost_usd=total_cost,
+    )
+
+
 def _grade_llm_judge(
     spec: dict[str, Any],
     response: ProviderResponse,
@@ -207,7 +355,11 @@ def _grade_llm_judge(
         return AssertionResult("llm_judge", False, "llm_judge requires a non-empty 'rubric'")
     if judge_provider is None:
         return AssertionResult("llm_judge", False, "no judge provider configured (pass --judge-provider)")
+    if "reference" in spec or "baseline" in spec:
+        return _grade_llm_judge_pairwise(spec, response, judge_provider, case, cache=cache)
+
     min_score = float(spec.get("min_score", 0.7))
+    samples = max(1, int(spec.get("samples", 1)))
     prompt_text = case.prompt if case is not None else ""
     judge_prompt = (
         "Grade the candidate assistant response strictly against the rubric.\n"
@@ -217,70 +369,85 @@ def _grade_llm_judge(
         f"Candidate output:\n{response.content}"
     )
     judge_sys = "You are a strict evaluation judge. Respond with valid JSON only."
-    judge_case = EvalCase(
-        id=f"judge:{case.id if case else 'inline'}",
-        prompt=judge_prompt,
-        assertions=[],
-        mock_response=spec.get("mock_judge_response"),
-    )
-    cache_key: str | None = None
-    jresp: ProviderResponse | None = None
-    if cache is not None:
-        cache_key = make_cache_key(
-            provider=f"judge:{judge_provider.name}",
-            model=judge_provider.model,
-            temperature=getattr(judge_provider, "temperature", None),
-            system_prompt=judge_sys,
-            messages=[{"role": "user", "content": judge_prompt}],
-            tools=[],
-            trial=1,
-            base_url=getattr(judge_provider, "base_url", ""),
-        )
-        jresp = cache.get(cache_key)
+    mock_raw = spec.get("mock_judge_response")
+    mock_list = mock_raw if isinstance(mock_raw, list) else None
 
-    if jresp is None:
-        try:
-            jresp = judge_provider.complete(judge_case, judge_sys)
-        except Exception as err:
-            return AssertionResult("llm_judge", False, f"judge provider failed: {err}")
-        if cache is not None and cache_key is not None:
-            cache.put(cache_key, f"judge:{judge_provider.name}", jresp)
+    total_tokens = 0
+    total_cost = 0.0
+    scores: list[float] = []
+    pass_votes = 0
+    last_reason = ""
 
-    j_tokens = jresp.prompt_tokens + jresp.completion_tokens
-    j_cost = jresp.cost_usd
-    ok_json, parsed = extract_json(jresp.content)
-    if not ok_json or not isinstance(parsed, dict):
-        return AssertionResult(
-            "llm_judge",
-            False,
-            "judge output is not valid JSON object",
-            judge_tokens=j_tokens,
-            judge_cost_usd=j_cost,
+    for s_idx in range(samples):
+        mock_for_call = (
+            mock_list[min(s_idx, len(mock_list) - 1)]
+            if mock_list
+            else (mock_raw if isinstance(mock_raw, dict) else None)
         )
-    raw_score = parsed.get("score")
-    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-        raw_pass = parsed.get("pass")
-        if not isinstance(raw_pass, bool):
+        jresp, err = _invoke_judge_once(
+            judge_provider,
+            judge_prompt,
+            judge_sys,
+            case,
+            mock_for_call,
+            s_idx + 1,
+            cache,
+        )
+        if err or jresp is None:
             return AssertionResult(
                 "llm_judge",
                 False,
-                "judge JSON missing numeric 'score' or boolean 'pass'",
-                judge_tokens=j_tokens,
-                judge_cost_usd=j_cost,
+                err or "judge failed",
+                judge_tokens=total_tokens,
+                judge_cost_usd=total_cost,
             )
-        score = 1.0 if raw_pass else 0.0
+        total_tokens += jresp.prompt_tokens + jresp.completion_tokens
+        total_cost += jresp.cost_usd
+        ok_json, parsed = extract_json(jresp.content)
+        if not ok_json or not isinstance(parsed, dict):
+            return AssertionResult(
+                "llm_judge",
+                False,
+                "judge output is not valid JSON object",
+                judge_tokens=total_tokens,
+                judge_cost_usd=total_cost,
+            )
+        raw_score = parsed.get("score")
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            raw_pass = parsed.get("pass")
+            if not isinstance(raw_pass, bool):
+                return AssertionResult(
+                    "llm_judge",
+                    False,
+                    "judge JSON missing numeric 'score' or boolean 'pass'",
+                    judge_tokens=total_tokens,
+                    judge_cost_usd=total_cost,
+                )
+            score = 1.0 if raw_pass else 0.0
+        else:
+            score = max(0.0, min(1.0, float(raw_score)))
+        explicit_pass = parsed.get("pass")
+        sample_passed = score >= min_score and (explicit_pass is not False)
+        if sample_passed:
+            pass_votes += 1
+        scores.append(score)
+        last_reason = str(parsed.get("reason", "")).strip() or f"score={score:.2f}"
+
+    avg_score = sum(scores) / len(scores)
+    if samples == 1:
+        passed = pass_votes == 1
+        detail = f"score={avg_score:.2f} (min {min_score:.2f}): {last_reason}"
     else:
-        score = max(0.0, min(1.0, float(raw_score)))
-    explicit_pass = parsed.get("pass")
-    passed = score >= min_score and (explicit_pass is not False)
-    reason = str(parsed.get("reason", "")).strip() or f"score={score:.2f}"
+        majority = (samples // 2) + 1
+        passed = pass_votes >= majority and avg_score >= min_score
+        detail = f"score={avg_score:.2f} (votes={pass_votes}/{samples}, min {min_score:.2f}): {last_reason}"
     return AssertionResult(
         "llm_judge",
         passed,
-        f"score={score:.2f} (min {min_score:.2f}): {reason}",
-        score=score,
-        judge_tokens=j_tokens,
-        judge_cost_usd=j_cost,
+        detail,
+        score=avg_score,
+        judge_tokens=total_tokens,
+        judge_cost_usd=total_cost,
     )
 
 
@@ -460,6 +627,17 @@ def grade_assertion(
             grader,
             ok,
             f"{response.latency_ms:.1f}ms <= {limit:.1f}ms" if ok else f"{response.latency_ms:.1f}ms exceeded {limit:.1f}ms",
+        )
+
+    if grader == "max_ttft_ms":
+        limit = float(spec.get("limit", 0))
+        if response.ttft_ms is None:
+            return AssertionResult(grader, False, "ttft_ms not recorded (enable --stream)")
+        ok = response.ttft_ms <= limit
+        return AssertionResult(
+            grader,
+            ok,
+            f"ttft {response.ttft_ms:.1f}ms <= {limit:.1f}ms" if ok else f"ttft {response.ttft_ms:.1f}ms exceeded {limit:.1f}ms",
         )
 
     if grader == "max_tokens":

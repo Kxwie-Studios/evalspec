@@ -936,6 +936,242 @@ class EvalSpecTests(unittest.TestCase):
             self.assertEqual(len(mat_obj["entries"]), 2)
             self.assertIn("[concise]", mat_obj["entries"][0]["label"])
 
+    def test_v23_sse_streaming_mcp_command_tools_and_pairwise_judge(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import sys
+        import threading
+        from evalspec.graders import grade_assertion
+        from evalspec.models import EvalCase, EvalSuite, ProviderResponse
+        from evalspec.providers import (
+            AnthropicProvider,
+            GeminiProvider,
+            MockProvider,
+            OllamaProvider,
+            OpenAICompatProvider,
+        )
+        from evalspec.runner import run_suite
+
+        class _SseHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path.endswith("/chat/completions"):
+                    chunks = [
+                        b'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"Hel"}}]}\n\n',
+                        b'data: {"model":"gpt-4o-mini","choices":[{"delta":{"content":"lo!"}}],"usage":{"prompt_tokens":10,"completion_tokens":6}}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for c in chunks:
+                        self.wfile.write(c)
+                        self.wfile.flush()
+                elif self.path.endswith("/v1/messages"):
+                    chunks = [
+                        b'data: {"type":"message_start","message":{"model":"claude-3-5-haiku","usage":{"input_tokens":12}}}\n\n',
+                        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi "}}\n\n',
+                        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Claude"}}\n\n',
+                        b'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for c in chunks:
+                        self.wfile.write(c)
+                        self.wfile.flush()
+                elif "streamGenerateContent" in self.path:
+                    chunks = [
+                        b'data: {"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"parts":[{"text":"Gem"}]}}]}\n\n',
+                        b'data: {"candidates":[{"content":{"parts":[{"text":"ini"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4}}\n\n',
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for c in chunks:
+                        self.wfile.write(c)
+                        self.wfile.flush()
+                elif self.path.endswith("/api/chat"):
+                    chunks = [
+                        b'{"model":"llama3","message":{"content":"Oll"}}\n',
+                        b'{"model":"llama3","message":{"content":"ama"},"prompt_eval_count":9,"eval_count":3,"done":true}\n',
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.end_headers()
+                    for c in chunks:
+                        self.wfile.write(c)
+                        self.wfile.flush()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), _SseHandler)
+        port = srv.server_port
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            c = EvalCase(id="s1", prompt="hi", assertions=[{"type": "max_ttft_ms", "limit": 5000}])
+            oa = OpenAICompatProvider("gpt-4o-mini", base_url=base, api_key_env="", stream=True)
+            r_oa = oa.complete(c, None)
+            self.assertEqual(r_oa.content, "Hello!")
+            self.assertIsNotNone(r_oa.ttft_ms)
+            self.assertIsNotNone(r_oa.tokens_per_sec)
+            self.assertTrue(grade_assertion({"type": "max_ttft_ms", "limit": 5000}, r_oa).passed)
+
+            an = AnthropicProvider("claude-3-5-haiku", base_url=base, api_key_env="", stream=True)
+            r_an = an.complete(c, None)
+            self.assertEqual(r_an.content, "Hi Claude")
+            self.assertIsNotNone(r_an.ttft_ms)
+
+            gm = GeminiProvider("gemini-2.5-flash", base_url=base, api_key_env="", stream=True)
+            r_gm = gm.complete(c, None)
+            self.assertEqual(r_gm.content, "Gemini")
+            self.assertIsNotNone(r_gm.ttft_ms)
+
+            ol = OllamaProvider("llama3", base_url=base, stream=True)
+            r_ol = ol.complete(c, None)
+            self.assertEqual(r_ol.content, "Ollama")
+            self.assertIsNotNone(r_ol.ttft_ms)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        mcp_script = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line: continue\n"
+            "    req = json.loads(line)\n"
+            "    m = req.get('method')\n"
+            "    rid = req.get('id')\n"
+            "    if rid is None: continue\n"
+            "    if m == 'initialize':\n"
+            "        res = {'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'mini','version':'1'}}\n"
+            "    elif m == 'tools/list':\n"
+            "        res = {'tools':[{'name':'mcp_add','description':'add','inputSchema':{'type':'object','properties':{'a':{'type':'integer'},'b':{'type':'integer'}}}}]}\n"
+            "    elif m == 'tools/call':\n"
+            "        args = req['params']['arguments']\n"
+            "        res = {'content':[{'type':'text','text':str(int(args['a'])+int(args['b']))}]}\n"
+            "    else:\n"
+            "        res = {}\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':res})+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cassette_p = tmp_dir / "tools.cassette.json"
+            suite_p = tmp_dir / "tools_suite.json"
+            suite_doc = {
+                "name": "v23-tools",
+                "mcp_servers": [{"name": "mini", "cmd": [sys.executable, "-c", mcp_script]}],
+                "command_tools": {
+                    "cli_echo": {
+                        "cmd": [sys.executable, "-c", "import sys; print('ECHO:' + sys.argv[1])", "{{msg}}"],
+                        "stdin_json": False,
+                    }
+                },
+                "cases": [
+                    {
+                        "id": "mcp-and-cmd",
+                        "prompt": "Use mcp_add and cli_echo",
+                        "max_turns": 3,
+                        "mock_response": {
+                            "turns": [
+                                {"content": "", "tool_calls": [{"id": "c1", "name": "mcp_add", "arguments": {"a": 17, "b": 25}}]},
+                                {"content": "", "tool_calls": [{"id": "c2", "name": "cli_echo", "arguments": {"msg": "ok42"}}]},
+                                {"content": "sum=42 echo=ok42"},
+                            ]
+                        },
+                        "assertions": [
+                            {"type": "contains", "value": "42"},
+                            {"type": "tool_calls", "required": ["mcp_add", "cli_echo"], "strict_order": True},
+                        ],
+                    }
+                ],
+            }
+            suite_p.write_text(json.dumps(suite_doc), encoding="utf-8")
+            self.assertEqual(
+                main(["run", str(suite_p), "--provider", "mock", "--record", str(cassette_p), "--out", str(tmp_dir / "out1.json"), "--no-progress"]),
+                0,
+            )
+            out1 = json.loads((tmp_dir / "out1.json").read_text(encoding="utf-8"))
+            trace = out1["cases"][0]["trials"][0]["trace"]
+            self.assertEqual(trace[0]["tool_results"][0]["output"], "42")
+            self.assertEqual(trace[1]["tool_results"][0]["output"], "ECHO:ok42")
+
+            cass_doc = json.loads(cassette_p.read_text(encoding="utf-8"))
+            self.assertIn("tool_interactions", cass_doc)
+            self.assertEqual(len(cass_doc["tool_interactions"]), 2)
+
+            self.assertEqual(
+                main(["run", str(suite_p), "--provider", "replay", "--cassette", str(cassette_p), "--out", str(tmp_dir / "out2.json"), "--no-progress"]),
+                0,
+            )
+            out2 = json.loads((tmp_dir / "out2.json").read_text(encoding="utf-8"))
+            self.assertEqual(out2["cases"][0]["trials"][0]["trace"][0]["tool_results"][0]["output"], "42")
+
+        judge = MockProvider(model="mock-judge")
+        cand = ProviderResponse(content="Detailed verified answer")
+        pair_pass = grade_assertion(
+            {
+                "type": "llm_judge",
+                "rubric": "Pick the clearer technical answer",
+                "reference": "Short vague answer",
+                "swap_order": True,
+                "min_score": 0.75,
+                "mock_judge_response": [
+                    {"content": '{"winner":"A","reason":"candidate wins first"}'},
+                    {"content": '{"winner":"B","reason":"candidate wins swapped"}'},
+                ],
+            },
+            cand,
+            judge_provider=judge,
+        )
+        self.assertTrue(pair_pass.passed)
+        self.assertEqual(pair_pass.score, 1.0)
+
+        pair_bias = grade_assertion(
+            {
+                "type": "llm_judge",
+                "rubric": "Pick the clearer technical answer",
+                "reference": "Short vague answer",
+                "swap_order": True,
+                "min_score": 0.75,
+                "mock_judge_response": [
+                    {"content": '{"winner":"A","reason":"pos bias"}'},
+                    {"content": '{"winner":"A","reason":"pos bias"}'},
+                ],
+            },
+            cand,
+            judge_provider=judge,
+        )
+        self.assertFalse(pair_bias.passed)
+        self.assertEqual(pair_bias.score, 0.5)
+
+        vote_pass = grade_assertion(
+            {
+                "type": "llm_judge",
+                "rubric": "Must be concise and accurate",
+                "samples": 3,
+                "min_score": 0.7,
+                "mock_judge_response": [
+                    {"content": '{"pass":true,"score":0.9,"reason":"good"}'},
+                    {"content": '{"pass":false,"score":0.5,"reason":"strict"}'},
+                    {"content": '{"pass":true,"score":0.85,"reason":"accurate"}'},
+                ],
+            },
+            cand,
+            judge_provider=judge,
+        )
+        self.assertTrue(vote_pass.passed)
+        self.assertIn("votes=2/3", vote_pass.detail)
+
 
 if __name__ == "__main__":
     unittest.main()

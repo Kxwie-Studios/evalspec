@@ -25,6 +25,7 @@ from .models import (
     TrialResult,
 )
 from .providers import Provider
+from .tools import LiveToolRuntime
 
 
 def _load_structured_file(path: Path) -> Any:
@@ -68,6 +69,8 @@ def load_suite(path: str | Path) -> EvalSuite:
             tags=[str(t) for t in (item.get("tags") or [])],
             mock_response=item.get("mock_response"),
             mock_tools=dict(item.get("mock_tools") or {}),
+            command_tools=dict(item.get("command_tools") or {}),
+            mcp_servers=list(item.get("mcp_servers") or []),
             max_turns=max(1, int(item.get("max_turns", 1))),
             response_format=item.get("response_format") if isinstance(item.get("response_format"), dict) else None,
         )
@@ -79,6 +82,8 @@ def load_suite(path: str | Path) -> EvalSuite:
         system=raw.get("system"),
         description=str(raw.get("description", "")),
         dataset_source=dataset_source,
+        mcp_servers=list(raw.get("mcp_servers") or []),
+        command_tools=dict(raw.get("command_tools") or {}),
     )
 
 
@@ -167,7 +172,7 @@ def _validate_assertion_spec(assertion: Any, ctx: str, errors: list[str]) -> Non
                 bv = assertion[bound_field]
                 if isinstance(bv, bool) or not isinstance(bv, int) or bv < 0:
                     errors.append(f"{ctx} '{bound_field}' must be a non-negative integer")
-    elif gtype in ("max_latency_ms", "max_tokens", "max_cost_usd"):
+    elif gtype in ("max_latency_ms", "max_ttft_ms", "max_tokens", "max_cost_usd"):
         lim = assertion.get("limit")
         if isinstance(lim, bool) or not isinstance(lim, (int, float)) or lim < 0:
             errors.append(f"{ctx} {gtype} requires non-negative numeric 'limit'")
@@ -312,9 +317,23 @@ def _invoke_provider(
     trial: int,
     cache: ResponseCache | None,
     rate_limiter: RateLimiter | None = None,
+    tool_runtime: LiveToolRuntime | None = None,
 ) -> ProviderResponse:
     sys_msg = case.system or suite.system
     initial_messages: list[dict[str, Any]] = [{"role": "user", "content": case.prompt}]
+    effective_tools = list(case.tools)
+    if tool_runtime is not None and tool_runtime.discovered_tools:
+        known_names = {
+            str((t.get("function") or t).get("name", ""))
+            for t in effective_tools
+            if isinstance(t, dict)
+        }
+        for dt in tool_runtime.discovered_tools:
+            dname = str((dt.get("function") or dt).get("name", ""))
+            if dname and dname not in known_names:
+                effective_tools.append(dt)
+                known_names.add(dname)
+
     cache_key: str | None = None
     if cache is not None:
         mock_sig = None
@@ -327,7 +346,7 @@ def _invoke_provider(
             temperature=getattr(provider, "temperature", None),
             system_prompt=sys_msg,
             messages=initial_messages,
-            tools=case.tools,
+            tools=effective_tools,
             trial=trial,
             max_turns=case.max_turns,
             mock_tools=case.mock_tools,
@@ -346,6 +365,8 @@ def _invoke_provider(
         trace: list[dict[str, Any]] = []
         call_counts: dict[str, int] = {}
         total_latency = 0.0
+        first_ttft: float | None = None
+        last_tps: float | None = None
         total_pt = 0
         total_ct = 0
         total_cached = 0
@@ -359,9 +380,13 @@ def _invoke_provider(
         for turn_idx in range(case.max_turns):
             if rate_limiter is not None:
                 rate_limiter.acquire()
-            resp = provider.complete_messages(messages, case.tools, sys_msg, case=case)
+            resp = provider.complete_messages(messages, effective_tools, sys_msg, case=case)
             turns += 1
             total_latency += resp.latency_ms
+            if first_ttft is None and resp.ttft_ms is not None:
+                first_ttft = resp.ttft_ms
+            if resp.tokens_per_sec is not None:
+                last_tps = resp.tokens_per_sec
             total_pt += resp.prompt_tokens
             total_ct += resp.completion_tokens
             total_cached += resp.cached_tokens
@@ -375,6 +400,7 @@ def _invoke_provider(
             turn_entry: dict[str, Any] = {
                 "turn": turns,
                 "latency_ms": round(resp.latency_ms, 2),
+                **({"ttft_ms": round(resp.ttft_ms, 2)} if resp.ttft_ms is not None else {}),
                 "prompt_tokens": resp.prompt_tokens,
                 "completion_tokens": resp.completion_tokens,
                 "reasoning_tokens": resp.reasoning_tokens,
@@ -398,7 +424,13 @@ def _invoke_provider(
                 if tc.thought_signature:
                     call_dict["thought_signature"] = tc.thought_signature
                 wire_calls.append(call_dict)
-                tool_out = _resolve_mock_tool(tc.name, tc.arguments, case.mock_tools, call_counts)
+                live_out: str | None = None
+                if tool_runtime is not None and tool_runtime.can_handle(tc.name):
+                    live_out = tool_runtime.call(tc.name, tc.arguments)
+                if live_out is not None:
+                    tool_out = live_out
+                else:
+                    tool_out = _resolve_mock_tool(tc.name, tc.arguments, case.mock_tools, call_counts)
                 turn_entry["tool_results"].append({"tool_call_id": cid, "name": tc.name, "output": tool_out})
                 tool_msgs.append(
                     {
@@ -425,16 +457,22 @@ def _invoke_provider(
             cached_tokens=total_cached,
             cache_creation_tokens=total_cache_create,
             reasoning_tokens=total_reasoning,
+            ttft_ms=first_ttft,
+            tokens_per_sec=last_tps,
             trace=trace,
         )
     else:
         if rate_limiter is not None:
             rate_limiter.acquire()
-        single = provider.complete(case, suite.system)
+        if effective_tools != case.tools and provider.supports_multi_turn():
+            single = provider.complete_messages(initial_messages, effective_tools, sys_msg, case=case)
+        else:
+            single = provider.complete(case, suite.system)
         trace = single.trace or [
             {
                 "turn": 1,
                 "latency_ms": round(single.latency_ms, 2),
+                **({"ttft_ms": round(single.ttft_ms, 2)} if single.ttft_ms is not None else {}),
                 "prompt_tokens": single.prompt_tokens,
                 "completion_tokens": single.completion_tokens,
                 "reasoning_tokens": single.reasoning_tokens,
@@ -459,6 +497,8 @@ def _invoke_provider(
             cached_tokens=single.cached_tokens,
             cache_creation_tokens=single.cache_creation_tokens,
             reasoning_tokens=single.reasoning_tokens,
+            ttft_ms=single.ttft_ms,
+            tokens_per_sec=single.tokens_per_sec,
             trace=trace,
         )
 
@@ -501,6 +541,8 @@ def _trial_to_dict(tr: TrialResult) -> dict[str, Any]:
         "reasoning_tokens": tr.reasoning_tokens,
         "judge_tokens": tr.judge_tokens,
         "judge_cost_usd": tr.judge_cost_usd,
+        "ttft_ms": tr.ttft_ms,
+        "tokens_per_sec": tr.tokens_per_sec,
         "trace": tr.trace,
     }
 
@@ -544,6 +586,8 @@ def _trial_from_dict(d: dict[str, Any]) -> TrialResult:
         reasoning_tokens=int(d.get("reasoning_tokens", 0)),
         judge_tokens=int(d.get("judge_tokens", 0)),
         judge_cost_usd=float(d.get("judge_cost_usd", 0.0)),
+        ttft_ms=float(d["ttft_ms"]) if d.get("ttft_ms") is not None else None,
+        tokens_per_sec=float(d["tokens_per_sec"]) if d.get("tokens_per_sec") is not None else None,
         trace=list(d.get("trace", [])),
     )
 
@@ -574,9 +618,18 @@ def _run_trial(
     cache: ResponseCache | None,
     judge_provider: Provider | None,
     rate_limiter: RateLimiter | None = None,
+    tool_runtime: LiveToolRuntime | None = None,
 ) -> TrialResult:
     try:
-        resp = _invoke_provider(case, suite, provider, trial, cache, rate_limiter=rate_limiter)
+        resp = _invoke_provider(
+            case,
+            suite,
+            provider,
+            trial,
+            cache,
+            rate_limiter=rate_limiter,
+            tool_runtime=tool_runtime,
+        )
     except Exception as err:
         err_msg = str(err)
         return TrialResult(
@@ -625,6 +678,8 @@ def _run_trial(
         reasoning_tokens=resp.reasoning_tokens,
         judge_tokens=judge_toks,
         judge_cost_usd=judge_cost,
+        ttft_ms=resp.ttft_ms,
+        tokens_per_sec=resp.tokens_per_sec,
         trace=list(resp.trace),
     )
 
@@ -670,34 +725,57 @@ def run_suite(
         else:
             pending.append((c_idx, t_num))
 
-    def _execute_one(c_idx: int, t_num: int) -> tuple[int, int, TrialResult]:
-        nonlocal completed
-        case = selected[c_idx]
-        tr = _run_trial(case, suite, provider, t_num, cache, judge_provider, rate_limiter=rate_limiter)
-        if ckpt_file is not None:
-            record = json.dumps({"case_id": case.id, "trial": t_num, "result": _trial_to_dict(tr)}, separators=(",", ":"))
-            with ckpt_lock:
-                ckpt_file.parent.mkdir(parents=True, exist_ok=True)
-                with ckpt_file.open("a", encoding="utf-8") as fh:
-                    fh.write(record + "\n")
-        with prog_lock:
-            completed += 1
-            done_now = completed
-        if progress_cb is not None:
-            progress_cb(case.id, t_num, done_now, total_tasks, tr)
-        return c_idx, t_num, tr
+    cassette_store = getattr(provider, "_store", None)
+    replay_only = provider.name == "replay"
+    all_mcp_specs: list[dict[str, Any]] = list(suite.mcp_servers)
+    all_cmd_tools: dict[str, Any] = dict(suite.command_tools)
+    for c in selected:
+        all_mcp_specs.extend(c.mcp_servers)
+        all_cmd_tools.update(c.command_tools)
 
-    max_workers = max(1, min(workers, len(pending))) if pending else 1
-    if max_workers == 1:
-        for c_idx, t_num in pending:
-            _, _, tr = _execute_one(c_idx, t_num)
-            buckets[c_idx][t_num - 1] = tr
-    else:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_execute_one, c_idx, t_num) for c_idx, t_num in pending]
-            for fut in futs:
-                c_idx, t_num, tr = fut.result()
+    with LiveToolRuntime(
+        mcp_specs=all_mcp_specs,
+        command_tools=all_cmd_tools,
+        cassette_store=cassette_store,
+        replay_only=replay_only,
+    ) as tool_runtime:
+        def _execute_one(c_idx: int, t_num: int) -> tuple[int, int, TrialResult]:
+            nonlocal completed
+            case = selected[c_idx]
+            tr = _run_trial(
+                case,
+                suite,
+                provider,
+                t_num,
+                cache,
+                judge_provider,
+                rate_limiter=rate_limiter,
+                tool_runtime=tool_runtime,
+            )
+            if ckpt_file is not None:
+                record = json.dumps({"case_id": case.id, "trial": t_num, "result": _trial_to_dict(tr)}, separators=(",", ":"))
+                with ckpt_lock:
+                    ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+                    with ckpt_file.open("a", encoding="utf-8") as fh:
+                        fh.write(record + "\n")
+            with prog_lock:
+                completed += 1
+                done_now = completed
+            if progress_cb is not None:
+                progress_cb(case.id, t_num, done_now, total_tasks, tr)
+            return c_idx, t_num, tr
+
+        max_workers = max(1, min(workers, len(pending))) if pending else 1
+        if max_workers == 1:
+            for c_idx, t_num in pending:
+                _, _, tr = _execute_one(c_idx, t_num)
                 buckets[c_idx][t_num - 1] = tr
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(_execute_one, c_idx, t_num) for c_idx, t_num in pending]
+                for fut in futs:
+                    c_idx, t_num, tr = fut.result()
+                    buckets[c_idx][t_num - 1] = tr
 
     results: list[CaseResult] = []
     for case, raw_trials in zip(selected, buckets):
@@ -731,6 +809,7 @@ def run_suite(
 
     all_trials = [tr for c in results for tr in c.trials]
     all_latencies = [tr.latency_ms for tr in all_trials if tr.error is None]
+    all_ttfts = [tr.ttft_ms for tr in all_trials if tr.error is None and tr.ttft_ms is not None]
     passed_cases = sum(1 for c in results if c.passed)
     pass_at_k_cases = sum(1 for c in results if c.pass_at_k)
     mean_trial_rate = sum(c.pass_rate for c in results) / len(results)
@@ -764,6 +843,7 @@ def run_suite(
         error_trials=error_trials,
         judge_tokens=judge_tokens,
         judge_cost_usd=judge_cost,
+        p50_ttft_ms=_percentile(all_ttfts, 50.0) if all_ttfts else None,
     )
 
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.3.0
+
+### Added
+- **SSE Streaming, TTFT & Throughput Telemetry (`evalspec/providers.py`, `--stream`, `max_ttft_ms`)**: Added stdlib SSE/NDJSON streaming support across OpenAI, Anthropic, Gemini, and Ollama recording per-trial `ttft_ms`, `tokens_per_sec`, and suite `p50_ttft_ms`, plus a `max_ttft_ms` latency grader.
+- **Live Stdio MCP Server & Sandboxed CLI Command Tools (`evalspec/tools.py`, `evalspec/cassette.py`)**: Added `McpStdioClient` (JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call`) and allowlisted `command_tools` (argv-only, no shell) for live multi-turn agent evaluations, with deterministic `tool_interactions` cassette recording and offline replay.
+- **Pairwise Position-Swapped & Majority-Vote `llm_judge` (`evalspec/graders.py`)**: Upgraded `llm_judge` with pairwise A/B `reference`/`baseline` comparison (`swap_order: true` to mitigate position bias), multi-sample majority voting (`samples: N`), and structured JSON `response_format` enforcement.
+- **Reusable GitHub Action (`action.yml`)**: Added a composite GitHub Action running `evalspec` with zero external dependencies and exporting `pass-rate`, `json-path`, and `html-path` outputs.
+
 ## v2.2.0
 
 ### Added

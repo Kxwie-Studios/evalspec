@@ -101,6 +101,7 @@ def _build_provider(
     custom_rates: dict[str, tuple[float, float]] | None = None,
     cassette_store: CassetteStore | None = None,
     replay_strict: bool = True,
+    stream: bool = False,
 ) -> Provider:
     if provider_name == "mock":
         fixtures = None
@@ -127,6 +128,7 @@ def _build_provider(
             timeout_s=timeout_s,
             max_retries=max_retries,
             custom_rates=custom_rates,
+            stream=stream,
         )
     if provider_name == "openai-responses":
         if not model:
@@ -152,6 +154,7 @@ def _build_provider(
             timeout_s=timeout_s,
             max_retries=max_retries,
             custom_rates=custom_rates,
+            stream=stream,
         )
     if provider_name == "anthropic":
         if not model:
@@ -165,6 +168,7 @@ def _build_provider(
             timeout_s=timeout_s,
             max_retries=max_retries,
             custom_rates=custom_rates,
+            stream=stream,
         )
     if provider_name == "gemini":
         if not model:
@@ -178,6 +182,7 @@ def _build_provider(
             timeout_s=timeout_s,
             max_retries=max_retries,
             custom_rates=custom_rates,
+            stream=stream,
         )
     raise ValueError(f"unknown provider: {provider_name}")
 
@@ -252,6 +257,7 @@ def _execute_run(args: argparse.Namespace) -> int:
             custom_rates=custom_rates,
             cassette_store=replay_store,
             replay_strict=not args.non_strict,
+            stream=bool(getattr(args, "stream", False)),
         )
         if args.record:
             record_store = CassetteStore(args.record)
@@ -346,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--update-cassette", action="store_true", help="Persist cassette updates")
     run_p.add_argument("--temperature", type=float, default=None, help="Sampling temperature (omitted when unset)")
     run_p.add_argument("--max-tokens", type=int, default=None, help="Optional output token cap")
+    run_p.add_argument("--stream", action="store_true", help="Stream provider responses via SSE and record TTFT / tokens/sec")
     run_p.add_argument("--max-rpm", type=float, default=0.0, help="Rate limit requests per minute")
     run_p.add_argument("--pricing", default="", help="Optional custom model pricing JSON")
     run_p.add_argument("--timeout", type=float, default=60.0)

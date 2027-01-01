@@ -24,6 +24,8 @@ class ProviderResponse:
     cached_tokens: int = 0
     cache_creation_tokens: int = 0
     reasoning_tokens: int = 0
+    ttft_ms: float | None = None
+    tokens_per_sec: float | None = None
     trace: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -37,6 +39,8 @@ class EvalCase:
     tags: list[str] = field(default_factory=list)
     mock_response: dict[str, Any] | None = None
     mock_tools: dict[str, Any] = field(default_factory=dict)
+    command_tools: dict[str, Any] = field(default_factory=dict)
+    mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     max_turns: int = 1
     response_format: dict[str, Any] | None = None
 
@@ -48,6 +52,8 @@ class EvalSuite:
     system: str | None = None
     description: str = ""
     dataset_source: str | None = None
+    mcp_servers: list[dict[str, Any]] = field(default_factory=list)
+    command_tools: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -81,6 +87,8 @@ class TrialResult:
     reasoning_tokens: int = 0
     judge_tokens: int = 0
     judge_cost_usd: float = 0.0
+    ttft_ms: float | None = None
+    tokens_per_sec: float | None = None
     trace: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -123,6 +131,7 @@ class SuiteResult:
     error_trials: int = 0
     judge_tokens: int = 0
     judge_cost_usd: float = 0.0
+    p50_ttft_ms: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +147,7 @@ class SuiteResult:
             "pass_at_k_rate": round(self.pass_at_k_rate, 4),
             "p50_latency_ms": round(self.p50_latency_ms, 2),
             "p95_latency_ms": round(self.p95_latency_ms, 2),
+            **({"p50_ttft_ms": round(self.p50_ttft_ms, 2)} if self.p50_ttft_ms is not None else {}),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
@@ -165,6 +175,8 @@ class SuiteResult:
                             "trial": t.trial,
                             "passed": t.passed,
                             "latency_ms": round(t.latency_ms, 2),
+                            **({"ttft_ms": round(t.ttft_ms, 2)} if t.ttft_ms is not None else {}),
+                            **({"tokens_per_sec": round(t.tokens_per_sec, 2)} if t.tokens_per_sec is not None else {}),
                             "prompt_tokens": t.prompt_tokens,
                             "completion_tokens": t.completion_tokens,
                             "cached_tokens": t.cached_tokens,

@@ -22,9 +22,9 @@
 ## What it does
 
 - **Zero external dependencies**: Pure Python 3.11+ standard library (`urllib`, `sqlite3`, `tomllib`, `csv`, `xml.etree`, `subprocess`, `concurrent.futures`).
-- **7 provider adapters + cassette replay**: `openai`, `openai-responses`, `anthropic` (exact `0.10x` cache-read / `1.25x` cache-write billing and HTTP 529 retry), `gemini` (`thought` filtering, `thoughtSignature`, reasoning token accounting), `ollama`, `mock`, and `replay` (deterministic git-diffable JSON cassettes recorded via `--record`).
-- **Agent & composite graders**: `exact`, `contains`, `not_contains`, `regex`, `json_valid`, recursive Draft 2020-12 `json_schema`, `json_path`, `tool_calls` (with `arg_schemas`, `min_calls`, `max_calls`, `strict_order`), `max_turns`, `max_latency_ms`, `max_tokens` (including reasoning tokens), `max_cost_usd`, `any_of`, `all_of`, timeout-bounded `command`, and cached `llm_judge`.
-- **Multi-turn suites, checkpointing & prompt matrix**: Run stateful/arg-matched `mock_tools`, resume interrupted runs via `--checkpoint`, throttle calls with `--max-rpm`, watch suites live with `--watch`, and compare model x prompt combinations with `evalspec matrix --target ... --system-file ...`.
+- **7 provider adapters + SSE streaming & cassette replay**: `openai`, `openai-responses`, `anthropic` (exact `0.10x` cache-read / `1.25x` cache-write billing and HTTP 529 retry), `gemini` (`thought` filtering, `thoughtSignature`, reasoning token accounting), `ollama`, `mock`, and `replay` (deterministic git-diffable JSON cassettes recorded via `--record`). Passing `--stream` captures `ttft_ms`, `tokens_per_sec`, and suite `p50_ttft_ms`.
+- **Live MCP & command tools + composite graders**: Connect stdio JSON-RPC 2.0 `mcp_servers` (auto-discovering `tools/list` schemas and recording `tool_interactions` into cassettes) or sandboxed argv-only `command_tools` alongside `mock_tools`. Grade with `exact`, `contains`, `not_contains`, `regex`, `json_valid`, recursive Draft 2020-12 `json_schema`, `json_path`, `tool_calls` (with `arg_schemas`, `min_calls`, `max_calls`, `strict_order`), `max_turns`, `max_latency_ms`, `max_ttft_ms`, `max_tokens`, `max_cost_usd`, `any_of`, `all_of`, timeout-bounded `command`, and cached `llm_judge` (supporting pairwise `reference`/`swap_order` A/B comparison and `samples: N` majority voting).
+- **Reusable GitHub Action (`action.yml`), checkpointing & prompt matrix**: Drop `uses: Kxwie-Studios/evalspec@v2.3.0` into CI workflows, resume interrupted runs via `--checkpoint`, throttle calls with `--max-rpm`, watch suites live with `--watch`, and compare model x prompt combinations with `evalspec matrix --target ... --system-file ...`.
 - **Workbench HTML reports & statistical diffing**: Single-file dark/light workbench HTML for `run` (per-trial heatmap + turn waterfall), `diff` (inline output/tool diff, paired bootstrap 95% CI, McNemar p-value, p95 latency delta, per-grader regression attribution, `--out diff.json`), and `matrix` (Pareto plot + clickable heatmap), alongside `--junit`, `--sarif`, and `--github-summary`.
 
 ## Requirements
@@ -33,7 +33,7 @@
 
 ## Usage
 
-Run directly from source, via the release `evalspec-2.2.0.pyz` zipapp, or install in editable mode:
+Run directly from source, via the release `evalspec-2.3.0.pyz` zipapp, or install in editable mode:
 
 ```bash
 pip install -e .

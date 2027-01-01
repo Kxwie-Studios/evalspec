@@ -49,6 +49,8 @@ def _serialize_response(resp: ProviderResponse) -> dict[str, Any]:
         "reasoning_tokens": resp.reasoning_tokens,
         "model": resp.model,
         "cost_usd": round(resp.cost_usd, 8),
+        **({"ttft_ms": round(resp.ttft_ms, 2)} if resp.ttft_ms is not None else {}),
+        **({"tokens_per_sec": round(resp.tokens_per_sec, 2)} if resp.tokens_per_sec is not None else {}),
     }
 
 
@@ -74,6 +76,8 @@ def _deserialize_response(data: dict[str, Any], default_model: str) -> ProviderR
         cached_tokens=int(data.get("cached_tokens", 0)),
         cache_creation_tokens=int(data.get("cache_creation_tokens", 0)),
         reasoning_tokens=int(data.get("reasoning_tokens", 0)),
+        ttft_ms=float(data["ttft_ms"]) if data.get("ttft_ms") is not None else None,
+        tokens_per_sec=float(data["tokens_per_sec"]) if data.get("tokens_per_sec") is not None else None,
     )
 
 
@@ -83,12 +87,21 @@ class CassetteStore:
         self._lock = threading.Lock()
         self._entries: dict[str, list[dict[str, Any]]] = {}
         self._cursors: dict[str, int] = {}
+        self._tool_entries: dict[str, list[dict[str, Any]]] = {}
+        self._tool_cursors: dict[str, int] = {}
+        self._discovered_tools: list[dict[str, Any]] = []
         if self.path.exists():
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("interactions"), dict):
                 for k, v in raw["interactions"].items():
                     if isinstance(v, list):
                         self._entries[str(k)] = list(v)
+            if isinstance(raw, dict) and isinstance(raw.get("tool_interactions"), dict):
+                for k, v in raw["tool_interactions"].items():
+                    if isinstance(v, list):
+                        self._tool_entries[str(k)] = list(v)
+            if isinstance(raw, dict) and isinstance(raw.get("discovered_tools"), list):
+                self._discovered_tools = [t for t in raw["discovered_tools"] if isinstance(t, dict)]
 
     def record(self, key: str, meta: dict[str, Any], response: ProviderResponse) -> None:
         entry = {
@@ -97,6 +110,11 @@ class CassetteStore:
         }
         with self._lock:
             self._entries.setdefault(key, []).append(entry)
+
+    def record_tool(self, key: str, meta: dict[str, Any], output: str) -> None:
+        entry = {"request": meta, "output": output}
+        with self._lock:
+            self._tool_entries.setdefault(key, []).append(entry)
 
     def replay(self, key: str, default_model: str) -> ProviderResponse | None:
         with self._lock:
@@ -108,10 +126,37 @@ class CassetteStore:
             self._cursors[key] = idx + 1
             return _deserialize_response(chosen["response"], default_model)
 
+    def replay_tool(self, key: str) -> str | None:
+        with self._lock:
+            bucket = self._tool_entries.get(key)
+            if not bucket:
+                return None
+            idx = self._tool_cursors.get(key, 0)
+            chosen = bucket[min(idx, len(bucket) - 1)]
+            self._tool_cursors[key] = idx + 1
+            return str(chosen.get("output", ""))
+
+    def record_discovered_tools(self, tools: list[dict[str, Any]]) -> None:
+        with self._lock:
+            seen = {str((t.get("function") or t).get("name", "")) for t in self._discovered_tools}
+            for t in tools:
+                name = str((t.get("function") or t).get("name", ""))
+                if name and name not in seen:
+                    self._discovered_tools.append(t)
+                    seen.add(name)
+
+    def replay_discovered_tools(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._discovered_tools)
+
     def save(self) -> None:
         with self._lock:
             ordered = {k: self._entries[k] for k in sorted(self._entries.keys())}
-            doc = {"format": "evalspec-cassette-v1", "interactions": ordered}
+            doc: dict[str, Any] = {"format": "evalspec-cassette-v1", "interactions": ordered}
+            if self._tool_entries:
+                doc["tool_interactions"] = {k: self._tool_entries[k] for k in sorted(self._tool_entries.keys())}
+            if self._discovered_tools:
+                doc["discovered_tools"] = self._discovered_tools
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
             tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")

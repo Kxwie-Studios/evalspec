@@ -97,6 +97,71 @@ def _http_json_post(
             raise RuntimeError(f"provider network error: {err}") from err
 
 
+def _http_sse_post(
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    timeout_s: float,
+    max_retries: int = 3,
+    retry_base_s: float = 0.5,
+) -> tuple[list[dict[str, Any]], float, float | None]:
+    data = json.dumps(body).encode("utf-8")
+    attempt = 0
+    while True:
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        started = time.perf_counter()
+        events: list[dict[str, Any]] = []
+        ttft_ms: float | None = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    if line.startswith("data:"):
+                        payload_str = line[5:].strip()
+                        if not payload_str or payload_str == "[DONE]":
+                            continue
+                    elif line.startswith("{"):
+                        payload_str = line
+                    else:
+                        continue
+                    try:
+                        obj = json.loads(payload_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict):
+                        if ttft_ms is None:
+                            ttft_ms = (time.perf_counter() - started) * 1000.0
+                        events.append(obj)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return events, elapsed_ms, ttft_ms
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")[:300]
+            retry_after = err.headers.get("Retry-After") if err.headers else None
+            status_code = err.code
+            err.close()
+            if status_code in _RETRYABLE_STATUSES and attempt < max_retries:
+                time.sleep(_retry_delay(retry_base_s, attempt, retry_after))
+                attempt += 1
+                continue
+            raise RuntimeError(f"provider HTTP {status_code}: {detail}") from err
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            if attempt < max_retries:
+                time.sleep(_retry_delay(retry_base_s, attempt))
+                attempt += 1
+                continue
+            raise RuntimeError(f"provider network error: {err}") from err
+
+
+def _calc_tps(completion_tokens: int, elapsed_ms: float, ttft_ms: float | None) -> float | None:
+    if completion_tokens <= 0 or elapsed_ms <= 0:
+        return None
+    gen_ms = elapsed_ms - (ttft_ms or 0.0)
+    secs = (gen_ms if gen_ms > 1.0 else elapsed_ms) / 1000.0
+    return round(completion_tokens / secs, 2) if secs > 0 else None
+
+
 def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
     if isinstance(raw_args, dict):
         return dict(raw_args)
@@ -232,6 +297,7 @@ class OpenAICompatProvider(Provider):
         max_retries: int = 3,
         retry_base_s: float = 0.5,
         custom_rates: dict[str, tuple[float, float]] | None = None,
+        stream: bool = False,
     ):
         self.name = "openai"
         self.model = model
@@ -243,6 +309,7 @@ class OpenAICompatProvider(Provider):
         self.max_retries = max_retries
         self.retry_base_s = retry_base_s
         self.custom_rates = custom_rates
+        self.stream = bool(stream)
         if not self.api_key and api_key_env and not _is_local_url(self.base_url):
             raise ValueError(f"environment variable {api_key_env} is not set")
 
@@ -310,6 +377,79 @@ class OpenAICompatProvider(Provider):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+
+        if self.stream:
+            body["stream"] = True
+            body["stream_options"] = {"include_usage": True}
+            events, elapsed_ms, ttft_ms = _http_sse_post(
+                f"{self.base_url}/chat/completions",
+                headers,
+                body,
+                timeout_s=self.timeout_s,
+                max_retries=self.max_retries,
+                retry_base_s=self.retry_base_s,
+            )
+            content_parts: list[str] = []
+            tc_acc: dict[int, dict[str, str]] = {}
+            usage: dict[str, Any] = {}
+            resp_model = self.model
+            for ev in events:
+                if ev.get("model"):
+                    resp_model = str(ev["model"])
+                if isinstance(ev.get("usage"), dict) and ev["usage"]:
+                    usage = ev["usage"]
+                for ch in ev.get("choices") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    delta = ch.get("delta") or {}
+                    if isinstance(delta.get("content"), str):
+                        content_parts.append(delta["content"])
+                    for raw_tc in delta.get("tool_calls") or []:
+                        if not isinstance(raw_tc, dict):
+                            continue
+                        idx = int(raw_tc.get("index", 0))
+                        slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if raw_tc.get("id"):
+                            slot["id"] = str(raw_tc["id"])
+                        fn = raw_tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["arguments"] += str(fn["arguments"])
+            content = "".join(content_parts)
+            calls = [
+                ToolCall(
+                    name=tc_acc[i]["name"],
+                    arguments=_parse_tool_args(tc_acc[i]["arguments"]),
+                    id=tc_acc[i]["id"],
+                )
+                for i in sorted(tc_acc.keys())
+                if tc_acc[i]["name"]
+            ]
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or max(0, len(content) // 4))
+            cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+            reasoning_tokens = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+            return ProviderResponse(
+                content=content,
+                tool_calls=calls,
+                latency_ms=elapsed_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                model=resp_model,
+                cost_usd=estimate_cost_usd(
+                    resp_model,
+                    prompt_tokens,
+                    completion_tokens,
+                    custom_rates=self.custom_rates,
+                    cached_tokens=cached_tokens,
+                    cache_read_multiplier=0.50,
+                ),
+                cached_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
+                ttft_ms=ttft_ms,
+                tokens_per_sec=_calc_tps(completion_tokens, elapsed_ms, ttft_ms),
+            )
 
         parsed, elapsed_ms = _http_json_post(
             f"{self.base_url}/chat/completions",
@@ -528,6 +668,7 @@ class OllamaProvider(Provider):
         max_retries: int = 2,
         retry_base_s: float = 0.5,
         custom_rates: dict[str, tuple[float, float]] | None = None,
+        stream: bool = False,
     ):
         self.name = "ollama"
         self.model = model
@@ -538,6 +679,7 @@ class OllamaProvider(Provider):
         self.max_retries = max_retries
         self.retry_base_s = retry_base_s
         self.custom_rates = custom_rates
+        self.stream = bool(stream)
 
     def supports_multi_turn(self) -> bool:
         return True
@@ -597,6 +739,53 @@ class OllamaProvider(Provider):
         if tools:
             body["tools"] = tools
 
+        if self.stream:
+            body["stream"] = True
+            events, elapsed_ms, ttft_ms = _http_sse_post(
+                f"{self.base_url}/api/chat",
+                {"Content-Type": "application/json"},
+                body,
+                timeout_s=self.timeout_s,
+                max_retries=self.max_retries,
+                retry_base_s=self.retry_base_s,
+            )
+            parts: list[str] = []
+            calls: list[ToolCall] = []
+            prompt_tokens = 0
+            completion_tokens = 0
+            resp_model = self.model
+            for ev in events:
+                if ev.get("model"):
+                    resp_model = str(ev["model"])
+                msg = ev.get("message") or {}
+                if isinstance(msg.get("content"), str) and msg["content"]:
+                    parts.append(msg["content"])
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    calls.append(
+                        ToolCall(
+                            name=str(fn.get("name", "")),
+                            arguments=_parse_tool_args(fn.get("arguments", {})),
+                            id=str(tc.get("id", "")),
+                        )
+                    )
+                if ev.get("prompt_eval_count"):
+                    prompt_tokens = int(ev["prompt_eval_count"])
+                if ev.get("eval_count"):
+                    completion_tokens = int(ev["eval_count"])
+            content = "".join(parts)
+            return ProviderResponse(
+                content=content,
+                tool_calls=calls,
+                latency_ms=elapsed_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                model=resp_model,
+                cost_usd=0.0,
+                ttft_ms=ttft_ms,
+                tokens_per_sec=_calc_tps(completion_tokens or max(1, len(content) // 4), elapsed_ms, ttft_ms),
+            )
+
         parsed, elapsed_ms = _http_json_post(
             f"{self.base_url}/api/chat",
             {"Content-Type": "application/json"},
@@ -643,6 +832,7 @@ class AnthropicProvider(Provider):
         max_retries: int = 3,
         retry_base_s: float = 0.5,
         custom_rates: dict[str, tuple[float, float]] | None = None,
+        stream: bool = False,
     ):
         self.name = "anthropic"
         self.model = model
@@ -654,6 +844,7 @@ class AnthropicProvider(Provider):
         self.max_retries = max_retries
         self.retry_base_s = retry_base_s
         self.custom_rates = custom_rates
+        self.stream = bool(stream)
         if not self.api_key and api_key_env and not _is_local_url(self.base_url):
             raise ValueError(f"environment variable {api_key_env} is not set")
 
@@ -730,6 +921,90 @@ class AnthropicProvider(Provider):
         if self.api_key:
             headers["x-api-key"] = self.api_key
 
+        if self.stream:
+            body["stream"] = True
+            events, elapsed_ms, ttft_ms = _http_sse_post(
+                f"{self.base_url}/v1/messages",
+                headers,
+                body,
+                timeout_s=self.timeout_s,
+                max_retries=self.max_retries,
+                retry_base_s=self.retry_base_s,
+            )
+            text_parts: list[str] = []
+            tool_blocks: dict[int, dict[str, str]] = {}
+            uncached_input = 0
+            cached_tokens = 0
+            cache_creation_tokens = 0
+            completion_tokens = 0
+            resp_model = self.model
+            for ev in events:
+                etype = ev.get("type")
+                if etype == "message_start":
+                    m = ev.get("message") or {}
+                    if m.get("model"):
+                        resp_model = str(m["model"])
+                    u = m.get("usage") or {}
+                    uncached_input = int(u.get("input_tokens") or 0)
+                    cached_tokens = int(u.get("cache_read_input_tokens") or 0)
+                    cache_creation_tokens = int(u.get("cache_creation_input_tokens") or 0)
+                elif etype == "content_block_start":
+                    cb = ev.get("content_block") or {}
+                    if cb.get("type") == "tool_use":
+                        idx = int(ev.get("index", 0))
+                        tool_blocks[idx] = {
+                            "id": str(cb.get("id", "")),
+                            "name": str(cb.get("name", "")),
+                            "input": "",
+                        }
+                elif etype == "content_block_delta":
+                    delta = ev.get("delta") or {}
+                    dtype = delta.get("type")
+                    if dtype == "text_delta":
+                        text_parts.append(str(delta.get("text", "")))
+                    elif dtype == "input_json_delta":
+                        idx = int(ev.get("index", 0))
+                        if idx in tool_blocks:
+                            tool_blocks[idx]["input"] += str(delta.get("partial_json", ""))
+                elif etype == "message_delta":
+                    u = ev.get("usage") or {}
+                    if u.get("output_tokens") is not None:
+                        completion_tokens = int(u["output_tokens"])
+            calls = [
+                ToolCall(
+                    name=tool_blocks[i]["name"],
+                    arguments=_parse_tool_args(tool_blocks[i]["input"] or "{}"),
+                    id=tool_blocks[i]["id"],
+                )
+                for i in sorted(tool_blocks.keys())
+                if tool_blocks[i]["name"]
+            ]
+            prompt_tokens = uncached_input + cached_tokens + cache_creation_tokens
+            content = "".join(text_parts)
+            return ProviderResponse(
+                content=content,
+                tool_calls=calls,
+                latency_ms=elapsed_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                model=resp_model,
+                cost_usd=estimate_cost_usd(
+                    resp_model,
+                    uncached_input,
+                    completion_tokens,
+                    custom_rates=self.custom_rates,
+                    cached_tokens=cached_tokens,
+                    cached_included_in_prompt=False,
+                    cache_read_multiplier=0.10,
+                    cache_creation_tokens=cache_creation_tokens,
+                    cache_write_multiplier=1.25,
+                ),
+                cached_tokens=cached_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+                ttft_ms=ttft_ms,
+                tokens_per_sec=_calc_tps(completion_tokens or max(1, len(content) // 4), elapsed_ms, ttft_ms),
+            )
+
         parsed, elapsed_ms = _http_json_post(
             f"{self.base_url}/v1/messages",
             headers,
@@ -798,6 +1073,7 @@ class GeminiProvider(Provider):
         max_retries: int = 3,
         retry_base_s: float = 0.5,
         custom_rates: dict[str, tuple[float, float]] | None = None,
+        stream: bool = False,
     ):
         self.name = "gemini"
         self.model = model
@@ -809,6 +1085,7 @@ class GeminiProvider(Provider):
         self.max_retries = max_retries
         self.retry_base_s = retry_base_s
         self.custom_rates = custom_rates
+        self.stream = bool(stream)
         if not self.api_key and api_key_env and not _is_local_url(self.base_url):
             raise ValueError(f"environment variable {api_key_env} is not set")
 
@@ -897,6 +1174,69 @@ class GeminiProvider(Provider):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["x-goog-api-key"] = self.api_key
+
+        if self.stream:
+            url = f"{self.base_url}/v1beta/models/{urllib.parse.quote(self.model, safe='')}:streamGenerateContent?alt=sse"
+            events, elapsed_ms, ttft_ms = _http_sse_post(
+                url,
+                headers,
+                body,
+                timeout_s=self.timeout_s,
+                max_retries=self.max_retries,
+                retry_base_s=self.retry_base_s,
+            )
+            text_parts: list[str] = []
+            calls: list[ToolCall] = []
+            usage: dict[str, Any] = {}
+            resp_model = self.model
+            for ev in events:
+                if ev.get("modelVersion"):
+                    resp_model = str(ev["modelVersion"])
+                if isinstance(ev.get("usageMetadata"), dict):
+                    usage = ev["usageMetadata"]
+                cands = ev.get("candidates") or []
+                if cands and isinstance(cands[0], dict):
+                    content_obj = cands[0].get("content") or {}
+                    for part in content_obj.get("parts") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        if "text" in part and not part.get("thought"):
+                            text_parts.append(str(part["text"]))
+                        if "functionCall" in part:
+                            fc = part["functionCall"] or {}
+                            calls.append(
+                                ToolCall(
+                                    name=str(fc.get("name", "")),
+                                    arguments=dict(fc.get("args") or {}),
+                                    id=str(fc.get("id", "")),
+                                    thought_signature=str(part.get("thoughtSignature") or ""),
+                                )
+                            )
+            prompt_tokens = int(usage.get("promptTokenCount") or 0)
+            completion_tokens = int(usage.get("candidatesTokenCount") or 0)
+            reasoning_tokens = int(usage.get("thoughtsTokenCount") or 0)
+            cached_tokens = int(usage.get("cachedContentTokenCount") or 0)
+            content = "".join(text_parts)
+            return ProviderResponse(
+                content=content,
+                tool_calls=calls,
+                latency_ms=elapsed_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                model=resp_model,
+                cost_usd=estimate_cost_usd(
+                    resp_model,
+                    prompt_tokens,
+                    completion_tokens,
+                    custom_rates=self.custom_rates,
+                    cached_tokens=cached_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                ),
+                cached_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
+                ttft_ms=ttft_ms,
+                tokens_per_sec=_calc_tps(completion_tokens or max(1, len(content) // 4), elapsed_ms, ttft_ms),
+            )
 
         url = f"{self.base_url}/v1beta/models/{urllib.parse.quote(self.model, safe='')}:generateContent"
         parsed, elapsed_ms = _http_json_post(
